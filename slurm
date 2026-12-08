@@ -597,7 +597,7 @@ cmd_ps() {  # per-task CPU and memory; summary unless a job ID is given
                 fi
                 ((mem[$jid] > memmax)) && memmax=${mem[$jid]}
             done
-            [[ $tasks -eq 0 && $name == '?' ]] && continue
+            if [[ $tasks -eq 0 && ( -z $name || $name == '?' ) ]]; then continue; fi
             peak=$(hbytes "$memmax"); [[ -n $peak ]] || peak='-'
             printf '  %-8s %-16s %-9s %6s %s%5s%s %8s %8s\n' \
                 "$id" "${name:-?}" "${part:-?}" "$tasks" \

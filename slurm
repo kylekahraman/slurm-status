@@ -500,6 +500,18 @@ cmd_io() {
     fi
 }
 
+mem_kib() {  # "189M" -> KiB as an integer; empty -> 0
+    awk -v v="${1:-0}" 'BEGIN {
+        n = v + 0
+        u = substr(v, length(v), 1)
+        if (u == "K") n *= 1
+        else if (u == "M") n *= 1024
+        else if (u == "G") n *= 1048576
+        else if (u == "T") n *= 1073741824
+        printf "%d", n
+    }'
+}
+
 task_of() {  # taskid jobid: true when the sstat row belongs to the job
     [[ $1 == "$2" || $1 == "$2".* || $1 == "$2"_* ]]
 }
@@ -524,7 +536,7 @@ cmd_ps() {  # per-task CPU and memory; summary unless a job ID is given
         while IFS='|' read -r jid cpu rss; do
             [[ -n $jid ]] || continue
             c0[$jid]=$(elapsed_sec "${cpu:-0}")
-            mem[$jid]=${rss%K}
+            mem[$jid]=$(mem_kib "$rss")
         done < <(sstat -a -j "$id" -P -n --format=JobID,AveCPU,MaxRSS 2>/dev/null)
     done
 
@@ -534,7 +546,7 @@ cmd_ps() {  # per-task CPU and memory; summary unless a job ID is given
         while IFS='|' read -r jid cpu rss; do
             [[ -n $jid ]] || continue
             c1[$jid]=$(elapsed_sec "${cpu:-0}")
-            mem[$jid]=${rss%K}
+            mem[$jid]=$(mem_kib "$rss")
         done < <(sstat -a -j "$id" -P -n --format=JobID,AveCPU,MaxRSS 2>/dev/null)
     done
 
@@ -587,7 +599,7 @@ cmd_ps() {  # per-task CPU and memory; summary unless a job ID is given
             done
             peak=$(hbytes "$memmax"); [[ -n $peak ]] || peak='-'
             printf '  %-8s %-16s %-9s %6s %s%5s%s %8s %8s\n' \
-                "$id" "${name:0:16}" "${part:0:9}" "$tasks" \
+                "$id" "${name:-?}" "${part:-?}" "$tasks" \
                 "$([[ $busy -eq 0 ]] && printf '%s' "$CR")" "$busy" "$C0" \
                 "$peak" \
                 "$(awk -v s="$total" -v t="$interval" 'BEGIN { printf "%.1f", s / t }')"

@@ -1,0 +1,651 @@
+#!/usr/bin/env bash
+# Compact Slurm monitoring for any project on a Slurm cluster.
+#
+#   slurm              dashboard: running, queued, failures today
+#   slurm q            queue, one line per job
+#   slurm h [n]        recent jobs today (default 15)
+#   slurm l [id]       follow the log of a job or array task
+#   slurm w [sec]      live dashboard (default 5 s)
+#   slurm why <id>     why a job is pending
+#   slurm ps [id]      per-task CPU cores and memory of running jobs
+#   slurm io <id>      live memory, disk I/O, log growth
+#   slurm eta <id>     progress and ETA from [n/N] in the log
+#   slurm k <id>       cancel a job
+#
+# Array logs: `slurm l 153211_7` follows task 7. `slurm l 153211`
+# follows the newest matching task log.
+set -uo pipefail
+
+if ((BASH_VERSINFO[0] < 4)); then
+    echo "slurm: bash 4 or newer is required (found ${BASH_VERSION})" >&2
+    exit 1
+fi
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+SELF="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
+REPO=$(dirname -- "$SCRIPT_DIR")
+CONFIG_FILE=${SLURM_STATUS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/slurm-status/config}
+
+config_value() {  # key -> value from the config file
+    local key=$1 value
+    [[ -r $CONFIG_FILE ]] || return 1
+    value=$(sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$CONFIG_FILE" | tail -n1)
+    value=${value%\"}
+    value=${value#\"}
+    [[ -n $value ]] || return 1
+    printf '%s' "${value/#\~/$HOME}"
+}
+
+log_dirs() {  # newline-separated existing log directories
+    local raw dir expanded
+    raw=${SLURM_LOG_DIRS:-$(config_value LOG_DIRS || true)}
+    if [[ -z $raw ]]; then
+        raw="$PWD/logs:$PWD/output/logs:$PWD/cluster/slurm/logs"
+        raw+=":$REPO/output/logs/*:$REPO/output/logs:$REPO/cluster/slurm/logs"
+    fi
+    (
+        local IFS=:
+        for dir in $raw; do
+            dir=${dir/#\~/$HOME}
+            for expanded in $dir; do
+                [[ -d $expanded ]] && printf '%s\n' "$expanded"
+            done
+        done
+    ) | awk '!seen[$0]++'
+}
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    CR=$'\033[31m' CG=$'\033[32m' CY=$'\033[33m' CD=$'\033[2m' C0=$'\033[0m'
+else
+    CR='' CG='' CY='' CD='' C0=''
+fi
+
+die() { echo "slurm: $*" >&2; exit 1; }
+
+trim() {
+    local s=$1
+    s=${s%%$'\n'*}
+    s=${s%"${s##*[![:space:]]}"}
+    printf '%s' "$s"
+}
+
+hbytes() {  # KiB -> human readable
+    local k=${1:-0}
+    if ((k >= 1048576)); then
+        printf '%d.%dG' $((k / 1048576)) $(((k % 1048576) * 10 / 1048576))
+    elif ((k >= 1024)); then
+        printf '%dM' $((k / 1024))
+    elif ((k > 0)); then
+        printf '%dK' "$k"
+    fi
+}
+
+reqmem() {  # "8Gn" -> "8G"
+    local m=${1:-}
+    printf '%s' "${m%[nc]}"
+}
+
+mem_used() {  # jobid -> "2.1G" (empty if not running)
+    local raw
+    raw=$(sstat -j "${1}.batch" -n -P --format=MaxRSS 2>/dev/null | head -n1)
+    raw=${raw%K}
+    [[ $raw =~ ^[0-9]+$ ]] && hbytes "$raw"
+}
+
+range_size() {  # "1-47%47" -> 47
+    local spec=${1:-} part a b n=0
+    spec=${spec%%%*}
+    local -a parts
+    IFS=, read -r -a parts <<<"$spec"
+    for part in "${parts[@]}"; do
+        if [[ $part == *-* ]]; then
+            a=${part%-*}
+            b=${part#*-}
+            n=$((n + b - a + 1))
+        else
+            [[ -n $part ]] && n=$((n + 1))
+        fi
+    done
+    printf '%d' "$n"
+}
+
+array_info() {  # jobid -> "1-47%47" (empty if the range is not visible)
+    scontrol show job "$1" 2>/dev/null |
+        tr ' ' '\n' |
+        sed -n 's/^ArrayTaskId=//p' |
+        grep -E '[-%,]' |
+        head -n1
+}
+
+dep_target() {  # jobid -> dependency token, e.g. 153204 or 153211_*
+    scontrol show job "$1" 2>/dev/null |
+        tr ' ' '\n' |
+        sed -n 's/^Dependency=[a-z]*:\([0-9_*]*\).*/\1/p' |
+        head -n1
+}
+
+array_done() {  # jobid -> number of COMPLETED tasks
+    sacct -j "$1" -X -n -P --format=JobID,State 2>/dev/null |
+        awk -F'|' -v b="$1" '$1 ~ "^" b "_[0-9]+$" && $2 ~ /^COMPLETED/ {n++} END {print n+0}'
+}
+
+progress() {  # done total -> "[####........] done/total"
+    local done=$1 total=$2 width=12 fill=0 i out=''
+    ((total > 0)) && fill=$((done * width / total))
+    for ((i = 0; i < width; i++)); do
+        ((i < fill)) && out+='#' || out+='.'
+    done
+    printf '[%s] %d/%d' "$out" "$done" "$total"
+}
+
+cmd_dashboard() {
+    local now rows line base range id name state elapsed left mem cpus reason node
+    local key total done_n usage bar label dep
+    local -a order=() running=() queued=() fails=() acct_rows=()
+    local run_n=0 pend_n=0 fail_n=0
+
+    now=$(date +%H:%M)
+    mapfile -t rows < <(squeue --me -h -t R,PD -o "%i|%j|%T|%M|%L|%m|%C|%r|%R|%P" 2>/dev/null)
+
+    declare -A g_name g_left g_mem g_reason g_node g_total g_run g_first g_arr g_range g_part
+    for line in "${rows[@]}"; do
+        IFS='|' read -r id name state elapsed left mem cpus reason node part <<<"$line"
+        key=${id%%_*}
+        if [[ -z ${g_name[$key]:-} ]]; then
+            order+=("$key")
+            g_name[$key]=$name
+            g_left[$key]=$left
+            g_mem[$key]=$mem
+            g_reason[$key]=$reason
+            g_node[$key]=$node
+            g_part[$key]=$part
+            g_total[$key]=0
+            g_run[$key]=0
+            g_arr[$key]=0
+            g_range[$key]=''
+        fi
+        [[ $id == *_* ]] && g_arr[$key]=1
+        g_total[$key]=$((g_total[$key] + 1))
+        if [[ $state == RUNNING ]]; then
+            g_run[$key]=$((g_run[$key] + 1))
+            run_n=$((run_n + 1))
+            [[ -z ${g_first[$key]:-} ]] && g_first[$key]=$id
+        else
+            local n_pend=1 r=''
+            if [[ $id == *"["* ]]; then
+                r=${id#*[}
+                r=${r%%]*}
+                r=${r%%%*}
+                n_pend=$(range_size "$r")
+            fi
+            pend_n=$((pend_n + n_pend))
+        fi
+    done
+
+    for key in "${order[@]}"; do
+        if ((g_arr[$key])); then
+            g_range[$key]=$(array_info "$key")
+            total=$(range_size "${g_range[$key]}")
+            ((total > 0)) && g_total[$key]=$total
+        fi
+        if ((g_run[$key] > 0)); then running+=("$key"); else queued+=("$key"); fi
+    done
+
+    printf '%sSLURM%s  %s  ·  %d running  %d queued' "$CD" "$C0" "$now" "$run_n" "$pend_n"
+
+    local done_n_total=0
+    local -a cancels=()
+    mapfile -t acct_rows < <(sacct -S today -X -n -P --format=JobID,JobName,State,Elapsed 2>/dev/null)
+    for line in "${acct_rows[@]}"; do
+        IFS='|' read -r id name state elapsed <<<"$line"
+        case $state in
+            COMPLETED*)
+                done_n_total=$((done_n_total + 1))
+                ;;
+            CANCELLED*)
+                [[ $id != *_* ]] && cancels+=("$line")
+                ;;
+            FAILED* | TIMEOUT* | OUT_OF_MEMORY* | NODE_FAIL* | BOOT_FAIL* | DEADLINE*)
+                fails+=("$line")
+                ;;
+        esac
+    done
+    fail_n=${#fails[@]}
+    local cancel_n=${#cancels[@]}
+    ((done_n_total > 0)) && printf '  ·  %d done' "$done_n_total"
+    ((fail_n > 0)) && printf '  ·  %s%d failed%s' "$CR" "$fail_n" "$C0"
+    ((cancel_n > 0)) && printf '  ·  %s%d cancelled%s' "$CY" "$cancel_n" "$C0"
+    printf '\n'
+
+    if ((${#running[@]})); then
+        printf '\n%sRUNNING%s\n' "$CD" "$C0"
+        printf '  %-8s %-16s %-9s %8s  %-9s  %s\n' JOBID NAME PARTITION LEFT MEM DETAIL
+        for key in "${running[@]}"; do
+            left=${g_left[$key]}
+            mem=$(reqmem "${g_mem[$key]}")
+            if ((g_total[$key] > 1)); then
+                done_n=$(array_done "$key")
+                ((g_total[$key] < done_n + g_run[$key])) && g_total[$key]=$((done_n + g_run[$key]))
+                usage=$(mem_used "${g_first[$key]}")
+                bar=$(progress "$done_n" "${g_total[$key]}")
+                label=${g_name[$key]}
+                [[ -n ${g_range[$key]} ]] && label+="[${g_range[$key]%%%*}]"
+                printf '  %-8s %-16s %-9s %8s  %-9s  %s%s · %d running%s\n' \
+                    "$key" "${label:0:16}" "${g_part[$key]}" "$left" "${usage:+$usage/task}" \
+                    "$CG" "$bar" "${g_run[$key]}" "$C0"
+            else
+                usage=$(mem_used "$key")
+                printf '  %-8s %-16s %-9s %8s  %-9s  %s\n' \
+                    "$key" "${g_name[$key]:0:16}" "${g_part[$key]}" "$left" "${usage:+$usage/$mem}" "${g_node[$key]}"
+            fi
+        done
+    fi
+
+    if ((${#queued[@]})); then
+        printf '\n%sQUEUED%s\n' "$CD" "$C0"
+        printf '  %-8s %-18s %-9s %8s  %s\n' JOBID NAME PARTITION MEM WAITING
+        for key in "${queued[@]}"; do
+            label=${g_name[$key]}
+            ((g_total[$key] > 1)) && [[ -n ${g_range[$key]} ]] && label+="[${g_range[$key]%%%*}]"
+            dep=$(dep_target "$key")
+            if [[ -n $dep ]]; then
+                reason="after ${dep%_\*}"
+                [[ $dep == *_* ]] && reason+=" (all tasks)"
+            else
+                reason=${g_reason[$key]}
+            fi
+            printf '  %-8s %-18s %-9s %8s  %s\n' \
+                "$key" "${label:0:18}" "${g_part[$key]}" "$(reqmem "${g_mem[$key]}")" "$reason"
+        done
+    fi
+
+    if ((fail_n > 0)); then
+        printf '\n%sFAILED TODAY%s\n' "$CD" "$C0"
+        local fail_start=0
+        ((fail_n > 3)) && fail_start=$((fail_n - 3))
+        for line in "${fails[@]:fail_start}"; do
+            IFS='|' read -r id name state elapsed <<<"$line"
+            printf '  %-10s %-18s %s%-11s%s %s\n' \
+                "$id" "${name:0:18}" "$CR" "${state%% *}" "$C0" "$elapsed"
+        done
+        ((fail_n > 3)) && printf '  %s... %d more: slurm h%s\n' "$CD" "$((fail_n - 3))" "$C0"
+    fi
+
+    printf '\n%s slurm l  follow log   slurm w  watch   slurm h  history %s\n' "$CD" "$C0"
+}
+
+cmd_queue() {
+    printf '%-20s %-16s %-9s %-9s %-10s %-10s %-5s %s\n' \
+        JOBID NAME STATE PARTITION ELAPSED LEFT MEM NODE/REASON
+    squeue --me -h -o "%i|%j|%T|%M|%L|%m|%R|%P" 2>/dev/null |
+        while IFS='|' read -r id name state elapsed left mem detail part; do
+            [[ $state == PENDING ]] && left='-'
+            printf '%-20s %-16s %-9s %-9s %-10s %-10s %-5s %s\n' \
+                "${id:0:20}" "${name:0:16}" "$state" "$part" "$elapsed" "$left" \
+                "$(reqmem "$mem")" "$(trim "$detail")"
+        done
+}
+
+cmd_history() {
+    local n=${1:-15} id name state elapsed end part
+    printf '%-12s %-20s %-9s %-11s %-10s %s\n' JOBID NAME PARTITION STATE ELAPSED END
+    sacct -S today -X -n -P --format=JobID,JobName%20,Partition,State,Elapsed,End 2>/dev/null |
+        tail -n "$n" | tac |
+        while IFS='|' read -r id name part state elapsed end; do
+            state=${state%% *}
+            if [[ $end == Unknown ]]; then
+                end='-'
+            else
+                end=${end#*T}
+                end=${end:0:5}
+            fi
+            printf '%-12s %-20s %-9s %-11s %-10s %s\n' \
+                "${id:0:12}" "${name:0:20}" "${part:0:9}" "$state" "$elapsed" "$end"
+        done
+}
+
+cmd_log() {
+    local id=${1:-} f dir
+    local -a files=() found=()
+    if [[ -n $id ]]; then
+        f=$(log_path "$id" || true)
+        [[ -n $f ]] && files=("$f")
+    fi
+    if ((${#files[@]} == 0)); then
+        while IFS= read -r dir; do
+            found=()
+            if [[ -n $id ]]; then
+                mapfile -t found < <(ls -t "$dir"/*"$id"*.out 2>/dev/null)
+            else
+                mapfile -t found < <(ls -t "$dir"/*.out 2>/dev/null)
+            fi
+            files+=("${found[@]}")
+        done < <(log_dirs)
+    fi
+    ((${#files[@]})) || die "no log found${id:+ for $id}; set SLURM_LOG_DIRS or LOG_DIRS in $CONFIG_FILE"
+    f=${files[0]}
+    printf '%s%s%s\n' "$CD" "${f##*/}" "$C0"
+    ((${#files[@]} > 1)) && printf '%s  newest of %d matching logs; use slurm l %s_TASK for one%s\n' \
+        "$CD" "${#files[@]}" "${id:-JOB}" "$C0"
+    exec tail -n 40 -F -- "$f"
+}
+
+cmd_watch() {
+    local sec=${1:-5}
+    if command -v watch >/dev/null 2>&1; then
+        exec watch -c -n "$sec" -t "$SELF"
+    fi
+    while :; do
+        clear
+        "$SELF"
+        sleep "$sec"
+    done
+}
+
+cmd_why() {
+    local id=${1:-} line name state elapsed limit reason start dep dstate
+    [[ -n $id ]] || die "usage: slurm why <jobid>"
+    line=$(squeue -h -j "$id" -o "%i|%j|%T|%M|%l|%r|%S|%P" 2>/dev/null | head -n1)
+    if [[ -z $line ]]; then
+        local jid jname jstate jexit jelapsed jend jpart
+        IFS='|' read -r jid jname jstate jexit jelapsed jend jpart < <(
+            sacct -j "$id" -X -n -P --format=JobID,JobName,State,ExitCode,Elapsed,End,Partition 2>/dev/null | head -n1
+        )
+        [[ -n ${jid:-} ]] || die "no job $id"
+        printf '%s  %s  %s  partition %s\n' "$jid" "$jname" "${jstate%% *}" "${jpart:-?}"
+        printf '  exit     %s\n  elapsed  %s\n  ended    %s\n' "$jexit" "$jelapsed" "${jend#*T}"
+        return
+    fi
+    IFS='|' read -r id name state elapsed limit reason start part <<<"$line"
+    printf '%s  %s  %s  partition %s\n' "$id" "$name" "$state" "$part"
+    printf '  reason   %s\n' "$reason"
+    dep=$(dep_target "$id")
+    if [[ -n $dep ]]; then
+        local dep_id=${dep%_\*}
+        dstate=$(squeue -h -j "$dep_id" -o "%T" 2>/dev/null | head -n1)
+        [[ -z $dstate ]] && dstate=$(sacct -j "$dep_id" -X -n -P --format=State 2>/dev/null | head -n1)
+        printf '  waits on %s (%s)\n' "$dep" "${dstate:-unknown}"
+    fi
+    [[ $start != N/A && $start != Unknown ]] && printf '  start    %s\n' "$start"
+    printf '  elapsed  %s / %s\n' "$elapsed" "$limit"
+}
+
+log_path() {
+    local id=${1:-} p='' dir key shown array_id name value
+    [[ -n $id ]] || return 1
+    for key in StdOut StdErr; do
+        value=$(scontrol show job "$id" 2>/dev/null | tr ' ' '\n' | sed -n "s/^${key}=//p" | head -n1)
+        if [[ -n $value && -f $value ]]; then
+            printf '%s' "$value"
+            return 0
+        fi
+        [[ -z $p && -n $value ]] && p=$value
+    done
+    # Array job submitted with a %A/%a template: turn it back into a glob.
+    if [[ -n $p && $p == *%* ]]; then
+        shown=$(scontrol show job "$id" 2>/dev/null | tr ' ' '\n')
+        array_id=$(sed -n 's/^ArrayJobId=//p' <<<"$shown" | head -n1)
+        name=$(sed -n 's/^JobName=//p' <<<"$shown" | head -n1)
+        p=${p//%A/${array_id:-${id%%_*}}}
+        p=${p//%j/${array_id:-${id%%_*}}}
+        p=${p//%x/$name}
+        p=${p//%a/*}
+        p=$(ls -t $p 2>/dev/null | head -n1)
+        if [[ -n $p ]]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    fi
+    while IFS= read -r dir; do
+        p=$(ls -t "$dir"/*"$id"*.out 2>/dev/null | head -n1)
+        if [[ -n $p ]]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done < <(log_dirs)
+    return 1
+}
+
+hbytes_b() {
+    local b=${1:-0}
+    if ((b >= 1073741824)); then
+        printf '%d.%dG' $((b / 1073741824)) $(((b % 1073741824) * 10 / 1073741824))
+    elif ((b >= 1048576)); then
+        printf '%d.%dM' $((b / 1048576)) $(((b % 1048576) * 10 / 1048576))
+    elif ((b >= 1024)); then
+        printf '%dK' $((b / 1024))
+    else
+        printf '%dB' "$b"
+    fi
+}
+
+elapsed_sec() {
+    local e=${1:-0} d=0 h=0 m=0 s=0
+    if [[ $e == *-* ]]; then
+        d=${e%%-*}
+        e=${e#*-}
+    fi
+    IFS=: read -r a b c <<<"$e"
+    if [[ -n ${c:-} ]]; then
+        h=$a
+        m=$b
+        s=$c
+    else
+        m=$a
+        s=$b
+    fi
+    printf '%d' $((10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s))
+}
+
+fmt_sec() {
+    local s=${1:-0}
+    if ((s >= 3600)); then
+        printf '%d:%02d:%02d' $((s / 3600)) $((s % 3600 / 60)) $((s % 60))
+    else
+        printf '%d:%02d' $((s / 60)) $((s % 60))
+    fi
+}
+
+cmd_io() {
+    local id=${1:-} line name state elapsed limit node rss cpu
+    local rchar wchar syscr syscw kv log size1 size2 rate probe out
+    [[ -n $id ]] || die "usage: slurm io <jobid>"
+
+    line=$(squeue -h -j "$id" -o "%j|%T|%M|%l|%R" 2>/dev/null | head -n1)
+    if [[ -n $line ]]; then
+        IFS='|' read -r name state elapsed limit node <<<"$line"
+    else
+        line=$(sacct -j "$id" -X -n -P --format=JobName,State,Elapsed,Timelimit,NodeList 2>/dev/null | head -n1)
+        [[ -n $line ]] || die "no job $id"
+        IFS='|' read -r name state elapsed limit node <<<"$line"
+        state=${state%% *}
+    fi
+
+    printf '%s  %s  %s  %s\n' "$id" "$name" "$state" "$node"
+    printf '  elapsed  %s / %s\n' "$elapsed" "$limit"
+
+    line=$(sstat -j "${id}.batch" -n -P --format=MaxRSS,AveCPU 2>/dev/null | head -n1)
+    if [[ -n $line ]]; then
+        IFS='|' read -r rss cpu <<<"$line"
+        [[ -n $rss && $rss != 0 ]] && printf '  mem      %s\n' "$(hbytes "${rss%K}")"
+        [[ -n $cpu ]] && printf '  cpu      %s\n' "$cpu"
+    fi
+
+    if [[ $state == RUNNING ]]; then
+        probe='p=$(ps -u "$USER" -o pid=,rss= --sort=-rss | awk "NR==1{print \$1}"); [ -n "$p" ] && awk "/^rchar|^wchar|^syscr|^syscw/{printf \"%s=%s \", \$1, \$2}" /proc/$p/io'
+        out=$(srun --jobid="$id" --overlap --ntasks=1 --cpus-per-task=1 bash -c "$probe" 2>/dev/null | tail -n1)
+        rchar=0 wchar=0 syscr=0 syscw=0
+        for kv in $out; do
+            case $kv in
+                rchar=*) rchar=${kv#*=} ;;
+                wchar=*) wchar=${kv#*=} ;;
+                syscr=*) syscr=${kv#*=} ;;
+                syscw=*) syscw=${kv#*=} ;;
+            esac
+        done
+        if ((rchar > 0 || wchar > 0)); then
+            printf '  io       read %s  write %s\n' "$(hbytes_b "$rchar")" "$(hbytes_b "$wchar")"
+            ((syscw > 0)) && printf '  writes   %d calls  avg %d B/call\n' "$syscw" $((wchar / syscw))
+        else
+            printf '  io       (srun probe unavailable)\n'
+        fi
+    fi
+
+    log=$(log_path "$id")
+    if [[ -n $log && -f $log ]]; then
+        size1=$(stat -c %s "$log" 2>/dev/null || echo 0)
+        sleep 3
+        size2=$(stat -c %s "$log" 2>/dev/null || echo 0)
+        rate=$(((size2 - size1) / 3))
+        printf '  log      %s  %s  +%s/s\n' "${log##*/}" "$(hbytes_b "$size2")" "$(hbytes_b "$rate")"
+    fi
+}
+
+cmd_ps() {
+    local id=${1:-} interval=${2:-10} jid cpu rss c0 c1 name part elapsed moved=0
+    local -a ids=()
+    local -A start=() first=() last=()
+    [[ $interval =~ ^[0-9]+$ ]] || die "usage: slurm ps [jobid] [seconds]"
+
+    if [[ -z $id || $id == all ]]; then
+        mapfile -t ids < <(squeue --me -h -t R -o "%i" 2>/dev/null |
+            sed 's/_[0-9][0-9]*$//' | awk '!seen[$0]++')
+        ((${#ids[@]})) || die "no running jobs"
+    else
+        ids=("$id")
+    fi
+
+    for id in "${ids[@]}"; do
+        while IFS='|' read -r jid cpu rss; do
+            [[ -n $jid ]] || continue
+            start[$jid]=$(elapsed_sec "${cpu:-0}")
+            first[$jid]=${rss%K}
+        done < <(sstat -a -j "$id" -P -n --format=JobID,AveCPU,MaxRSS 2>/dev/null)
+    done
+
+    sleep "$interval"
+
+    for id in "${ids[@]}"; do
+        IFS='|' read -r name part elapsed < <(
+            squeue -h -j "$id" -o "%j|%P|%M" 2>/dev/null | head -n1
+        )
+        printf '\n%s%s%s  %s  ·  partition %s  ·  %s elapsed\n' \
+            "$CG" "$id" "$C0" "${name:-?}" "${part:-?}" "${elapsed:-?}"
+        printf '  %-16s %10s %13s %8s\n' TASK 'CPU TIME' 'CORES IN USE' MEM
+        while IFS='|' read -r jid cpu rss; do
+            [[ -n $jid ]] || continue
+            c0=${start[$jid]:-}
+            [[ -n $c0 ]] || continue
+            c1=$(elapsed_sec "${cpu:-0}")
+            ((c1 > c0)) && moved=1
+            last[$jid]=${rss%K}
+            printf '  %-16s %10s %13s %8s\n' \
+                "$jid" "${cpu:-0}" \
+                "$(awk -v a="$c0" -v b="$c1" -v t="$interval" 'BEGIN { printf "%.2f", (b - a) / t }')" \
+                "$(hbytes "${rss%K}")"
+        done < <(sstat -a -j "$id" -P -n --format=JobID,AveCPU,MaxRSS 2>/dev/null)
+    done
+    ((moved)) || printf '\n%sNo CPU time advanced in %ds. Slurm samples roughly every 30-60 s, so retry with a longer interval before assuming the job is idle.%s\n' \
+        "$CD" "$interval" "$C0"
+}
+
+cmd_eta() {
+    local id=${1:-} log last cur='' total='' state elapsed secs rate eta
+    local chunk start end last_img
+    [[ -n $id ]] || die "usage: slurm eta <jobid>"
+    log=$(log_path "$id")
+    [[ -n $log && -f $log ]] || die "no log for $id"
+
+    last=$(grep -oE '\[[[:space:]]*[0-9]+/[0-9]+\]' "$log" 2>/dev/null | tail -n1)
+    if [[ -n $last ]]; then
+        cur=${last#[}
+        cur=${cur%%/*}
+        cur=${cur// /}
+        total=${last#*/}
+        total=${total%]}
+    else
+        chunk=$(grep -oE 'chunk [0-9]+-[0-9]+' "$log" 2>/dev/null | head -n1)
+        [[ -n $chunk ]] || die "no progress marker in ${log##*/}"
+        chunk=${chunk#chunk }
+        start=${chunk%-*}
+        end=${chunk#*-}
+        last_img=$(grep -oE 'Image [0-9]+ done' "$log" 2>/dev/null | tail -n1 | grep -oE '[0-9]+')
+        [[ -n $last_img ]] || last_img=$start
+        cur=$((10#$last_img - 10#$start + 1))
+        total=$((10#$end - 10#$start + 1))
+    fi
+
+    state=$(squeue -h -j "$id" -o "%T" 2>/dev/null | head -n1)
+    elapsed=$(squeue -h -j "$id" -o "%M" 2>/dev/null | head -n1)
+    if [[ -z $state ]]; then
+        IFS='|' read -r state elapsed < <(sacct -j "$id" -X -n -P --format=State,Elapsed 2>/dev/null | head -n1)
+        state=${state%% *}
+    fi
+    elapsed=${elapsed:-0:00}
+
+    printf 'job %s  %s  progress %d/%d  elapsed %s\n' "$id" "$state" "$cur" "$total" "$elapsed"
+
+    if ((cur >= total)); then
+        if [[ $state == COMPLETED ]]; then
+            printf '  completed in %s\n' "$elapsed"
+        else
+            printf '  progress complete; finalizing (save/cleanup)\n'
+        fi
+        return
+    fi
+    ((cur > 0)) || return
+
+    secs=$(elapsed_sec "$elapsed")
+    ((secs > 0)) || return
+    rate=$(awk -v c="$cur" -v s="$secs" 'BEGIN { printf "%.2f", c / s * 60 }')
+    eta=$(awk -v c="$cur" -v t="$total" -v s="$secs" 'BEGIN { printf "%d", (t - c) * s / c }')
+    printf '  rate     %s items/min\n  eta      %s\n' "$rate" "$(fmt_sec "$eta")"
+}
+
+cmd_cancel() {
+    local id=${1:-}
+    [[ -n $id ]] || die "usage: slurm k <jobid>"
+    scancel "$id" && echo "cancelled $id"
+}
+
+cmd_dirs() {
+    local dir n=0
+    while IFS= read -r dir; do
+        printf '  %s\n' "$dir"
+        ((n++))
+    done < <(log_dirs)
+    ((n)) || printf '  (none found; set SLURM_LOG_DIRS or LOG_DIRS in %s)\n' "$CONFIG_FILE"
+    printf '\n%sjob logs come from scontrol StdOut first, then these directories.%s\n' "$CD" "$C0"
+}
+
+cmd_help() {
+    cat <<'EOF'
+slurm              dashboard: running, queued, failures today
+slurm q            queue, one line per job
+slurm h [n]        recent jobs today (default 15)
+slurm l [id]       follow the log of a job or array task
+slurm w [sec]      live dashboard (default 5 s)
+slurm why <id>     why a job is pending, or how it ended
+slurm ps [id] [s]  CPU cores in use and memory per task (default: all, 10 s)
+slurm io <id>      live memory, disk I/O, log growth
+slurm eta <id>     progress and ETA from [n/N] in the log
+slurm dirs         which log directories are searched
+slurm k <id>       cancel a job
+EOF
+}
+
+case ${1:-} in
+'' | status | dash) cmd_dashboard ;;
+q | queue) cmd_queue ;;
+h | hist | history) shift; cmd_history "${1:-15}" ;;
+l | log | logs) shift; cmd_log "${1:-}" ;;
+w | watch) shift; cmd_watch "${1:-5}" ;;
+why) shift; cmd_why "${1:-}" ;;
+ps | p | top) shift; cmd_ps "${1:-}" "${2:-10}" ;;
+io) shift; cmd_io "${1:-}" ;;
+eta) shift; cmd_eta "${1:-}" ;;
+dirs) cmd_dirs ;;
+k | kill | cancel) shift; cmd_cancel "${1:-}" ;;
+-h | --help | help) cmd_help ;;
+*) die "unknown command: $1 (try: slurm help)" ;;
+esac

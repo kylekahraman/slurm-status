@@ -1,104 +1,112 @@
-# slurm-jobstat
+# slurm-status
 
-Two small commands for the questions you ask a Slurm queue all day:
+Compact Slurm monitoring for a login node. One command, no dependencies
+beyond bash 4 and the usual Slurm clients.
 
-- Why is my job pending?
-- How much CPU is it actually using?
-- How much memory did it reach?
-- What is in its log, and where is that log file?
+```
+SLURM  15:51  ·  30 running  0 queued  ·  33 done
 
-```bash
-jobstat                   # table of your queued jobs
-jobstat 131025_1          # state, reason, resources, accounting, last 15 log lines
-jobstat 131025_1 --watch  # refresh every 10 seconds while queued or running
-jobstat 131025_1 --log    # complete log in a pager; q exits
-jobstat 131025_1 --follow # follow live output; Ctrl-C stops
+RUNNING
+  JOBID    NAME             PARTITION     LEFT  MEM        DETAIL
+  168445   bf_glasser_adhoc gpu-m     23:00:00  5.2G/task  [............] 0/30 · 30 running
+
+QUEUED
+  JOBID    NAME               PARTITION      MEM  WAITING
+  168999   cort_betas[1-30]   cpu-m          16G  Priority
 ```
 
-`inspect-log 131025_1` shows the log tail only. `-f` follows, `-n` sets the
-line count.
+## Commands
 
-Standard library only. All numbers come from the Slurm commands on the machine
-where `jobstat` runs, so run it on a login node that sees the same cluster as
-the jobs.
+| Command | What it does |
+| --- | --- |
+| `slurm` | dashboard: running, queued, failures today |
+| `slurm q` | queue, one line per job or array task |
+| `slurm h [n]` | recent jobs today (default 15) |
+| `slurm l [id]` | follow the log of a job or array task |
+| `slurm w [sec]` | live dashboard (default 5 s) |
+| `slurm why <id>` | why a job is pending, or how it ended |
+| `slurm ps [id] [sec]` | CPU cores in use and memory per task |
+| `slurm io <id>` | memory, disk I/O, log growth |
+| `slurm eta <id>` | progress and ETA from `[n/N]` in the log |
+| `slurm dirs` | which log directories are searched |
+| `slurm k <id>` | cancel a job |
+
+### `slurm ps`
+
+The dashboard shows one line per job. `slurm ps` shows one line per array task,
+which answers whether each task is working or waiting:
+
+```
+168445  bf_glasser_adhoc  ·  partition gpu-m  ·  05:49:22 elapsed
+  TASK               CPU TIME  CORES IN USE      MEM
+  168445_1              01:21          3.98     380M
+  168445_2              02:21          3.97     468M
+```
+
+Cores in use is CPU time growth divided by the sample interval. Slurm writes
+`sstat` counters roughly every 30 to 60 seconds, so a shorter interval can show
+`0.00` for a busy job. Use at least 60 seconds before concluding that a task is
+idle.
 
 ## Install
 
 ```bash
-uv tool install git+https://github.com/kylekahraman/slurm-jobstat
-# or
-pip install --user git+https://github.com/kylekahraman/slurm-jobstat
+git clone https://github.com/kylekahraman/slurm-status
+cd slurm-status
+./install.sh            # symlinks slurm into ~/bin
 ```
 
-Requires Python 3.8 or newer and `squeue`, `scontrol`, `sstat`, `sacct` on
-`PATH`.
+Ensure `~/bin` is on `PATH` and remove any old `slurm()` function or alias from
+`~/.bashrc`, so the script is used instead.
 
-On CoBIC the system `python3` is 3.6, so install with the newer project
-interpreter:
+No cluster internet access: copy the single `slurm` file to the login node and
+put it on `PATH`.
 
-```bash
-~/.conda/envs_ppc/ncwm/bin/python -m pip install --user git+https://github.com/kylekahraman/slurm-jobstat
-```
-
-If the console scripts are not on `PATH`, `python -m slurm_jobstat` runs
-`jobstat`.
-
-## What the output means
-
-- `REASON` is the pending reason Slurm reports. The tool does not guess a
-  cause.
-- While the job runs, CPU time and `MaxRSS`/`AveRSS` are batch-step values from
-  `sstat`. `sstat` updates periodically, so a short `--watch` interval can show
-  zero and then jump.
-- `CPU EFFICIENCY` is CPU time divided by elapsed time divided by allocated
-  CPUs. `--watch` adds the CPU time delta between two samples, which estimates
-  effective cores in use. High CPU time does not prove scientific progress.
-- For a finished job the same fields come from `sacct`, while Slurm still
-  retains the accounting record.
-- For jobs with more than one Slurm task, `sstat` CPU time is an average over
-  tasks. Read it together with the printed task count.
+Requires bash 4 or newer. The CoBIC system `/bin/bash` is 3.2, so use a bash 4
+from the environment (`#!/usr/bin/env bash` picks up the first one on `PATH`).
 
 ## Log lookup order
 
-1. `StdOut` and `StdErr` from `scontrol show job`. This works on any cluster
-   with no configuration, because Slurm stores the path each job used.
-2. Configured log directories, newest file first, matching the full job ID
-   token. Task `1` never matches task `10`.
+`slurm l` finds a log in this order:
+
+1. `StdOut`, then `StdErr`, from `scontrol show job`. Slurm stores the path each
+   job actually used, so this works for any project without configuration.
+2. The same path with `%A`, `%a`, `%j`, `%x` expanded to a glob, for array jobs
+   submitted with a template such as `logs/%A_%a.out`.
+3. Configured directories, newest file first.
 
 ## Configuration
 
-Optional. Use it when log lookup falls back to directory search, or when jobs
-were submitted by older scripts.
+Optional. Step 1 usually resolves the log, so configure this only when Slurm no
+longer retains the record.
 
-`~/.config/slurm-jobstat/config.json`:
+`~/.config/slurm-status/config`:
 
-```json
-{
-  "project": "/mnt/hpc/projects/G0066-ncwm_connectivity",
-  "log_dirs": [
-    "cluster/slurm/logs",
-    "data/bids/*/derivatives/*/logs"
-  ]
-}
+```
+LOG_DIRS=~/proj/logs:~/proj/output/logs/gb_runs
 ```
 
-Relative `log_dirs` entries resolve against `project`, and glob patterns are
-allowed. The default when `project` is set and `log_dirs` is absent is
-`["cluster/slurm/logs", "cluster/logs"]`.
+`SLURM_LOG_DIRS` overrides the file, `SLURM_STATUS_CONFIG` points at another
+file. Defaults, checked relative to the current directory and the script
+location:
 
-Override precedence: `--project PATH`, then `$JOBSTAT_PROJECT`, then the config
-file. `$JOBSTAT_CONFIG` points at a different config file. `$XDG_CONFIG_HOME`
-is respected.
-
-## Exit codes
-
-`0` job found and readable. `1` no queue or accounting record, or no log file.
-`2` bad arguments, or an array parent with several tasks, where you must name
-the task (`131025_1`). `130` interrupted.
-
-## Development
-
-```bash
-uv venv && uv pip install -e .
-.venv/bin/python -m unittest discover -s tests -t .
 ```
+./logs  ./output/logs  ./cluster/slurm/logs
+<repo>/output/logs/*  <repo>/output/logs  <repo>/cluster/slurm/logs
+```
+
+Glob patterns are allowed. `slurm dirs` prints what is actually searched.
+
+## What the numbers are
+
+- `LEFT` is the time limit remaining, as Slurm reports it.
+- `MEM` while running is `MaxRSS` of the batch step from `sstat`, one value per
+  shown job. For arrays the dashboard uses the first task; `slurm ps` shows all
+  tasks.
+- `CORES IN USE` is derived from CPU time growth, not from a live CPU counter.
+- `ETA` comes from `[n/N]` markers in the log. Without markers, `slurm eta` uses
+  the `chunk a-b` and `Image n done` lines of the gfb pipeline and fails
+  otherwise.
+- `slurm io` probes the process through `srun --overlap`. If `srun` is blocked,
+  it prints `(srun probe unavailable)`.
+- Pending reasons are printed as Slurm states them.

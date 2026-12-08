@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "slurm-jobstat"
+version = "0.1.0"
+description = "Inspect a Slurm job's state, pending reason, CPU and memory use, and log files from one command."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Kyle Kahraman" }]
+keywords = ["slurm", "hpc", "cluster", "monitoring"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Distributed Computing",
+]
+dependencies = []
+
+[project.scripts]
+jobstat = "slurm_jobstat.cli:main_status"
+inspect-log = "slurm_jobstat.cli:main_inspect"
+
+[project.urls]
+Homepage = "https://github.com/kylekahraman/slurm-jobstat"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/slurm_jobstat"]

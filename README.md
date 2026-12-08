@@ -25,7 +25,7 @@ QUEUED
 | `slurm l [id]` | follow the log of a job or array task; no ID means the newest running job |
 | `slurm w [sec]` | live dashboard (default 5 s) |
 | `slurm why <id>` | why a job is pending, or how it ended |
-| `slurm ps [id] [sec]` | CPU cores in use and memory per task |
+| `slurm ps [id] [sec]` | CPUs in use per job, or per task for one job |
 | `slurm io <id>` | memory, disk I/O, log growth |
 | `slurm eta <id>` | progress and ETA from `[n/N]` in the log |
 | `slurm dirs` | which log directories are searched |
@@ -33,20 +33,20 @@ QUEUED
 
 ### `slurm ps`
 
-The dashboard shows one line per job. `slurm ps` shows one line per array task,
-which answers whether each task is working or waiting:
+`slurm ps` samples twice, then reports per job how many tasks advanced and how
+many cores the job holds in total:
 
 ```
-168445  bf_glasser_adhoc  ·  partition gpu-m  ·  05:49:22 elapsed
-  TASK               CPU TIME  CORES IN USE      MEM
-  168445_1              01:21          3.98     380M
-  168445_2              02:21          3.97     468M
+RUNNING  17:21  ·  60s sample
+  JOBID    NAME             PARTITION  TASKS  BUSY     PEAK    CORES
+  168445   bf_glasser_adhoc gpu-m         30    30     2.8G     27.4
+  168999   cort_betas       cpu-m          0     0        -      0.0
 ```
 
-Cores in use is CPU time growth divided by the sample interval. Slurm writes
-`sstat` counters roughly every 30 to 60 seconds, so a shorter interval can show
-`0.00` for a busy job. Use at least 60 seconds before concluding that a task is
-idle.
+`slurm ps 168445` drills into one job and lists every task. `BUSY` counts tasks
+whose CPU time grew during the sample, which answers whether the array is
+working or mostly waiting. Slurm writes `sstat` counters roughly every 30 to 60
+seconds, so use at least 60 seconds before concluding that a task is idle.
 
 ## Install
 

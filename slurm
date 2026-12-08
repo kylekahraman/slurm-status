@@ -500,51 +500,100 @@ cmd_io() {
     fi
 }
 
-cmd_ps() {
-    local id=${1:-} interval=${2:-10} jid cpu rss c0 c1 name part elapsed moved=0
+task_of() {  # taskid jobid: true when the sstat row belongs to the job
+    [[ $1 == "$2" || $1 == "$2".* || $1 == "$2"_* ]]
+}
+
+cmd_ps() {  # per-task CPU and memory; summary unless a job ID is given
+    local want=${1:-} interval=${2:-60} id jid cpu rss name part left tasks busy total memmax peak
+    local detail=0
     local -a ids=()
-    local -A start=() first=() last=()
+    local -A c0=() c1=() mem=()
     [[ $interval =~ ^[0-9]+$ ]] || die "usage: slurm ps [jobid] [seconds]"
 
-    if [[ -z $id || $id == all ]]; then
+    if [[ -n $want && $want != all ]]; then
+        detail=1
+        ids=("$want")
+    else
         mapfile -t ids < <(squeue --me -h -t R -o "%i" 2>/dev/null |
             sed 's/_[0-9][0-9]*$//' | awk '!seen[$0]++')
         ((${#ids[@]})) || die "no running jobs"
-    else
-        ids=("$id")
     fi
 
     for id in "${ids[@]}"; do
         while IFS='|' read -r jid cpu rss; do
             [[ -n $jid ]] || continue
-            start[$jid]=$(elapsed_sec "${cpu:-0}")
-            first[$jid]=${rss%K}
+            c0[$jid]=$(elapsed_sec "${cpu:-0}")
+            mem[$jid]=${rss%K}
         done < <(sstat -a -j "$id" -P -n --format=JobID,AveCPU,MaxRSS 2>/dev/null)
     done
 
     sleep "$interval"
 
     for id in "${ids[@]}"; do
-        IFS='|' read -r name part elapsed < <(
-            squeue -h -j "$id" -o "%j|%P|%M" 2>/dev/null | head -n1
-        )
-        printf '\n%s%s%s  %s  ·  partition %s  ·  %s elapsed\n' \
-            "$CG" "$id" "$C0" "${name:-?}" "${part:-?}" "${elapsed:-?}"
-        printf '  %-16s %10s %13s %8s\n' TASK 'CPU TIME' 'CORES IN USE' MEM
         while IFS='|' read -r jid cpu rss; do
             [[ -n $jid ]] || continue
-            c0=${start[$jid]:-}
-            [[ -n $c0 ]] || continue
-            c1=$(elapsed_sec "${cpu:-0}")
-            ((c1 > c0)) && moved=1
-            last[$jid]=${rss%K}
-            printf '  %-16s %10s %13s %8s\n' \
-                "$jid" "${cpu:-0}" \
-                "$(awk -v a="$c0" -v b="$c1" -v t="$interval" 'BEGIN { printf "%.2f", (b - a) / t }')" \
-                "$(hbytes "${rss%K}")"
+            c1[$jid]=$(elapsed_sec "${cpu:-0}")
+            mem[$jid]=${rss%K}
         done < <(sstat -a -j "$id" -P -n --format=JobID,AveCPU,MaxRSS 2>/dev/null)
     done
-    ((moved)) || printf '\n%sNo CPU time advanced in %ds. Slurm samples roughly every 30-60 s, so retry with a longer interval before assuming the job is idle.%s\n' \
+
+    if ((detail)); then
+        IFS='|' read -r name part left < <(squeue -h -j "$want" -o "%j|%P|%L" 2>/dev/null | head -n1)
+        tasks=0 busy=0 total=0 memmax=0
+        for jid in "${!c0[@]}"; do
+            task_of "$jid" "$want" || continue
+            ((tasks++))
+            if [[ -n ${c1[$jid]:-} ]] && ((c1[$jid] > c0[$jid])); then
+                ((busy++))
+                total=$((total + c1[$jid] - c0[$jid]))
+            fi
+            ((mem[$jid] > memmax)) && memmax=${mem[$jid]}
+        done
+        peak=$(hbytes "$memmax"); [[ -n $peak ]] || peak='-'
+        printf '\n%s%s%s  %s  ·  %s  ·  %d tasks  ·  %s cores  ·  peak %s\n' \
+            "$CG" "$want" "$C0" "${name:-?}" "${part:-?}" "$tasks" \
+            "$(awk -v s="$total" -v t="$interval" 'BEGIN { printf "%.1f", s / t }')" "$peak"
+        if ((tasks == 0)); then
+            printf '  %sno sstat data: the job ended or its step is not visible%s\n' "$CY" "$C0"
+            return 0
+        fi
+        printf '  %-16s %10s %9s %8s\n' TASK 'CPU TIME' CORES MEM
+        while IFS= read -r jid; do
+            task_of "$jid" "$want" || continue
+            cpu=$(awk -v a="${c0[$jid]}" -v b="${c1[$jid]:-${c0[$jid]}}" -v t="$interval" \
+                'BEGIN { printf "%.2f", (b - a) / t }')
+            if [[ $cpu == 0.00 ]]; then
+                printf '  %-16s %10s %s%9s%s %8s\n' "$jid" "$(fmt_sec "${c0[$jid]}")" "$CD" "$cpu" "$C0" "$(hbytes "${mem[$jid]}")"
+            else
+                printf '  %-16s %10s %s%9s%s %8s\n' "$jid" "$(fmt_sec "${c0[$jid]}")" "$CG" "$cpu" "$C0" "$(hbytes "${mem[$jid]}")"
+            fi
+        done < <(printf '%s\n' "${!c0[@]}" |
+            awk -F'_' '{ printf "%d %s\n", (NF > 1 ? $2 + 0 : 0), $0 }' | sort -n | cut -d' ' -f2-)
+    else
+        printf '\n%sRUNNING%s  %s  ·  %ds sample\n' "$CD" "$C0" "$(date +%H:%M)" "$interval"
+        printf '  %-8s %-16s %-9s %6s %5s %8s %8s\n' JOBID NAME PARTITION TASKS BUSY PEAK CORES
+        for id in "${ids[@]}"; do
+            IFS='|' read -r name part left < <(squeue -h -j "$id" -o "%j|%P|%L" 2>/dev/null | head -n1)
+            tasks=0 busy=0 total=0 memmax=0
+            for jid in "${!c0[@]}"; do
+                task_of "$jid" "$id" || continue
+                ((tasks++))
+                if [[ -n ${c1[$jid]:-} ]] && ((c1[$jid] > c0[$jid])); then
+                    ((busy++))
+                    total=$((total + c1[$jid] - c0[$jid]))
+                fi
+                ((mem[$jid] > memmax)) && memmax=${mem[$jid]}
+            done
+            peak=$(hbytes "$memmax"); [[ -n $peak ]] || peak='-'
+            printf '  %-8s %-16s %-9s %6s %s%5s%s %8s %8s\n' \
+                "$id" "${name:0:16}" "${part:0:9}" "$tasks" \
+                "$([[ $busy -eq 0 ]] && printf '%s' "$CR")" "$busy" "$C0" \
+                "$peak" \
+                "$(awk -v s="$total" -v t="$interval" 'BEGIN { printf "%.1f", s / t }')"
+        done
+    fi
+    printf '\n%sCORES is CPU-time growth over %ds. Slurm samples sstat every 30-60 s, so a shorter interval can read 0.00 for a busy task.%s\n' \
         "$CD" "$interval" "$C0"
 }
 

@@ -22,7 +22,7 @@ QUEUED
 | `slurm` | dashboard: running, queued, failures today |
 | `slurm q` | queue, one line per job or array task |
 | `slurm h [n]` | recent jobs today (default 15) |
-| `slurm l [id]` | follow the log of a job or array task |
+| `slurm l [id]` | follow the log of a job or array task; no ID means the newest running job |
 | `slurm w [sec]` | live dashboard (default 5 s) |
 | `slurm why <id>` | why a job is pending, or how it ended |
 | `slurm ps [id] [sec]` | CPU cores in use and memory per task |

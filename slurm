@@ -304,29 +304,27 @@ cmd_history() {
         done
 }
 
+newest_running_id() {  # newest started task among running jobs
+    squeue --me -h -t R -o "%i|%S" 2>/dev/null |
+        sort -t'|' -k2 | tail -n1 | cut -d'|' -f1
+}
+
+newest_today_id() {  # last job that ended today
+    sacct -S today -X -n -P --format=JobID,End 2>/dev/null |
+        sort -t'|' -k2 | tail -n1 | cut -d'|' -f1
+}
+
 cmd_log() {
-    local id=${1:-} f dir
-    local -a files=() found=()
-    if [[ -n $id ]]; then
-        f=$(log_path "$id" || true)
-        [[ -n $f ]] && files=("$f")
+    local id=${1:-} f
+    if [[ -z $id ]]; then
+        id=$(newest_running_id)
+        [[ -n $id ]] || id=$(newest_today_id)
+        [[ -n $id ]] || die "no running or completed job today"
+        printf '%snewest job: %s%s\n' "$CD" "$id" "$C0"
     fi
-    if ((${#files[@]} == 0)); then
-        while IFS= read -r dir; do
-            found=()
-            if [[ -n $id ]]; then
-                mapfile -t found < <(ls -t "$dir"/*"$id"*.out 2>/dev/null)
-            else
-                mapfile -t found < <(ls -t "$dir"/*.out 2>/dev/null)
-            fi
-            files+=("${found[@]}")
-        done < <(log_dirs)
-    fi
-    ((${#files[@]})) || die "no log found${id:+ for $id}; set SLURM_LOG_DIRS or LOG_DIRS in $CONFIG_FILE"
-    f=${files[0]}
+    f=$(log_path "$id" || true)
+    [[ -n $f ]] || die "no log found for $id; set SLURM_LOG_DIRS or LOG_DIRS in $CONFIG_FILE"
     printf '%s%s%s\n' "$CD" "${f##*/}" "$C0"
-    ((${#files[@]} > 1)) && printf '%s  newest of %d matching logs; use slurm l %s_TASK for one%s\n' \
-        "$CD" "${#files[@]}" "${id:-JOB}" "$C0"
     exec tail -n 40 -F -- "$f"
 }
 
@@ -421,6 +419,7 @@ hbytes_b() {
 
 elapsed_sec() {
     local e=${1:-0} d=0 h=0 m=0 s=0
+    e=${e%%.*}          # sstat reports CPU time as MM:SS.000
     if [[ $e == *-* ]]; then
         d=${e%%-*}
         e=${e#*-}

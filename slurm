@@ -600,7 +600,7 @@ cmd_ps() {  # per-task CPU and memory; summary unless a job ID is given
             if [[ $tasks -eq 0 && ( -z $name || $name == '?' ) ]]; then continue; fi
             peak=$(hbytes "$memmax"); [[ -n $peak ]] || peak='-'
             printf '  %-8s %-16s %-9s %6s %s%5s%s %8s %8s\n' \
-                "$id" "${name:-?}" "${part:-?}" "$tasks" \
+                "$id" "${name:-ended}" "${part:-?}" "$tasks" \
                 "$([[ $busy -eq 0 ]] && printf '%s' "$CR")" "$busy" "$C0" \
                 "$peak" \
                 "$(awk -v s="$total" -v t="$interval" 'BEGIN { printf "%.1f", s / t }')"

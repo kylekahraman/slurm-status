@@ -346,9 +346,12 @@ cmd_log() {
 cmd_watch() {
     local sec=${1:-5} key rc
     [[ $sec =~ ^[0-9]+$ ]] || die "usage: slurm w [seconds]"
+    printf '\033[?25l'
+    trap 'printf "\033[?25h"' EXIT
     while :; do
-        clear
+        printf '\033[H'
         SLURM_WATCH=1 "$SELF"
+        printf '\033[J'
         if [ ! -t 0 ]; then
             sleep "$sec"
             continue

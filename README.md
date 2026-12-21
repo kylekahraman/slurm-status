@@ -1,29 +1,29 @@
 # slurm-status
 
-Compact Slurm monitoring for a login node. A single Go binary with no runtime
-dependencies beyond the Slurm clients.
+Watch many Slurm jobs without typing Slurm commands. A single Go binary for the
+login node, with no runtime dependencies beyond the Slurm clients.
 
 ```
-SLURM  15:51  ·  30 running  0 queued  ·  33 done
+SLURM  19:17  ·  10 running  0 queued  ·  24 h: 236 done, 34 failed
+FS  bic_flash 36% (1.2T free, ino 38%)
+REQ  10 tasks · 10 cpus · 120.0G RAM reserved
 
-RUNNING
-  JOBID    NAME             PARTITION     LEFT  MEM        DETAIL
-  168445   bf_glasser_adhoc gpu-m     23:00:00  5.2G/task  [............] 0/30 · 30 running
-
-QUEUED
-  JOBID    NAME               PARTITION      MEM  WAITING
-  168999   cort_betas[1-30]   cpu-m          16G  Priority
+  RUNNING
+  JOBID    NAME               PARTITION     ELAPSED       LEFT  MEM         CPU     DETAIL
+  198647   upd_ml_alpha       16GBSppc         6:03      53:57  10.5G/12G   0.7/1   bic-svhpcppc02
+  198638   upd5_bb_multi      16GBSppc         6:06      53:54  5.2G/12G    0.7/1   [###.....] 2/5 · 3 run
 ```
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `slurm` | dashboard: running, queued, failures today |
+| `slurm` | dashboard: running, queued, recent failures |
 | `slurm q` | queue, one line per job or array task |
-| `slurm h [n]` | recent jobs today (default 15) |
+| `slurm h [n]` | jobs of the last 24 hours (default 15) |
+| `slurm f` | every failed job of the last 24 hours, newest first |
 | `slurm l [id]` | follow the log of a job or array task; no ID means the newest running job |
-| `slurm w [sec]` | live dashboard (default 5 s) |
+| `slurm w [sec]` | live view with logs, array tasks and cancel (default 5 s) |
 | `slurm why <id>` | why a job is pending, or how it ended |
 | `slurm ps [id] [sec]` | CPUs in use per job, or per task for one job |
 | `slurm io <id>` | memory, disk I/O, log growth |
@@ -43,34 +43,46 @@ RUNNING  17:21  ·  60s sample
   168999   cort_betas       cpu-m          0     0        -      0.0
 ```
 
-The dashboard RUNNING table shows elapsed time, time left, memory used against
-the requested memory, and average CPU cores used against the requested cores.
-CPU is the lifetime average from `sstat`, so it lags a short spike. It turns
-green above 0.4 cores, yellow below 0.4, and red below 0.05.
+The dashboard shows memory used against the requested memory and average CPU
+cores used against the requested cores. For an array, `MEM` is the task that
+uses the most and `CPU` the mean over its running tasks. Memory turns yellow at
+75 % of the request and red at 90 %. CPU is the average since the start, so it
+lags a short spike. It is green from 0.4 cores, yellow below, and red below
+0.05. `ELAPSED` and `LEFT` belong to the task with the least time left.
 
 `slurm ps 168445` drills into one job and lists every task. `BUSY` counts tasks
 whose CPU time grew during the sample, which answers whether the array is
 working or mostly waiting. Slurm writes `sstat` counters roughly every 30 to 60
 seconds, so use at least 60 seconds before concluding that a task is idle.
 
+### Live view
+
+`slurm w` keeps the job list on screen and refreshes it in the background.
+
+| Key | Action |
+| --- | --- |
+| up/down or `j`/`k`, `g`/`G` | move, jump to the first or last job |
+| `enter` | open an array's tasks, or the log of a single job |
+| `l` | follow the log; `up` scrolls back, `G` follows again |
+| `y`, `i` | `slurm why` or `slurm io` for the selected job |
+| `x` | cancel the job, array or task, after a `y` |
+| `r`, `p` | refresh now, pause |
+| `esc`, `q` | back, quit |
+
+If Slurm stops answering, the last known queue stays on screen with the error
+in red.
+
+### Load on Slurm
+
+The dashboard makes four Slurm calls in parallel, however many jobs there are.
+The live view calls `squeue` at every refresh. It repeats `sacct` and `sstat`
+every 30 seconds, or when a job starts or ends.
+
 ### Filesystem pressure
 
-The dashboard and `slurm w` show one `FS` line under the header. It reports free
-space and inode use for `$HOME`, plus local disk read/write
-throughput from `/proc/diskstats`. The measurement is read-only: it writes no
-test files. GPFS traffic is network traffic and does not appear in the local
-disk rate.
-
-`slurm w` refreshes every 5 s by default. Keys:
-
-- `q` quit, `r` refresh now, `p` pause or resume
-- `j`/`k` or arrow keys move the `>` selection between running, queued, and
-  failed jobs shown in the table
-- `l` show the last log lines, `i` show `slurm io`, `y` show `slurm why` for
-  the selected job; press any key to return
-
-The header also shows a `REQ` line with your running tasks, requested CPUs,
-and reserved RAM. Colors stay on in watch mode.
+The `FS` line reports free space and inode use for `$HOME`. The live view adds
+local disk throughput from `/proc/diskstats`. The measurement writes no files.
+GPFS traffic is network traffic and does not appear in the local disk rate.
 
 Set `FS_PATHS` in the config to choose other paths (colon-separated):
 
@@ -86,13 +98,13 @@ cd slurm-status
 ./install.sh            # builds slurm and symlinks it into ~/bin
 ```
 
-Ensure `~/bin` is on `PATH` and remove any old `slurm()` function or alias from
+Building needs Go 1.26 or newer. Ensure `~/bin` is on `PATH` and remove any old `slurm()` function or alias from
 `~/.bashrc`.
 
 For the CoBIC cluster, cross-compile from the Mac and copy the binary:
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=ppc64le go build -ldflags="-s -w" -o slurm-linux .
+CGO_ENABLED=0 GOOS=linux GOARCH=ppc64le go build -trimpath -ldflags="-s -w" -o slurm-linux .
 ```
 
 No cluster internet access is needed. Replace the file behind the `slurm`
@@ -107,6 +119,9 @@ symlink with the binary.
 2. The same path with `%A`, `%a`, `%j`, `%x` expanded to a glob, for array jobs
    submitted with a template such as `logs/%A_%a.out`.
 3. Configured directories, newest file first.
+4. The usual log directories of the project the job was submitted from, then of
+   your other jobs of the last 7 days. `sacct` still knows these after
+   `scontrol` has forgotten the job.
 
 ## Configuration
 
@@ -133,13 +148,10 @@ Glob patterns are allowed. `slurm dirs` prints what is actually searched.
 ## What the numbers are
 
 - `LEFT` is the time limit remaining, as Slurm reports it.
-- `MEM` while running is `MaxRSS` of the batch step from `sstat`, one value per
-  shown job. For arrays the dashboard uses the first task; `slurm ps` shows all
-  tasks.
+- `MEM` while running is `MaxRSS` from `sstat`, which Slurm updates every 30 to
+  60 seconds.
 - `CORES IN USE` is derived from CPU time growth, not from a live CPU counter.
-- `FS` shows `df` usage and `df -i` inode use of `$HOME` and any `FS_PATHS`, then
-  local disk throughput over 1 s. `io` is omitted when `/proc/diskstats` is
-  unavailable.
+- `FS` shows `df` usage and `df -i` inode use of `$HOME` or `FS_PATHS`.
 - `ETA` comes from `[n/N]` markers in the log. Without markers, `slurm eta` uses
   the `chunk a-b` and `Image n done` lines of the gfb pipeline and fails
   otherwise.

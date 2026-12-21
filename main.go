@@ -98,15 +98,6 @@ func envInt(name string, fallback int) int {
 	return n
 }
 
-type cmdResult struct {
-	out string
-	err error
-}
-
-// cmdCache keeps command results between watch keypresses, so moving the
-// selection does not query the controller again. It is nil outside watch.
-var cmdCache map[string]cmdResult
-
 func runCmd(timeout time.Duration, name string, args ...string) string {
 	out, _ := query(timeout, name, args...)
 	return out
@@ -114,26 +105,9 @@ func runCmd(timeout time.Duration, name string, args ...string) string {
 
 // query is runCmd for callers that must tell an empty answer from a failure.
 func query(timeout time.Duration, name string, args ...string) (string, error) {
-	key := name + "\x00" + strings.Join(args, "\x00")
-	if res, ok := cmdCache[key]; ok {
-		return res.out, res.err
-	}
-	out, err := execCmd(timeout, name, args...)
-	if cmdCache != nil {
-		cmdCache[key] = cmdResult{out, err}
-	}
-	return out, err
-}
-
-func execCmd(timeout time.Duration, name string, args ...string) (string, error) {
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	out, err := cmd.Output()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).Output()
 	if ctx.Err() != nil {
 		err = fmt.Errorf("%s: no answer within %s", name, timeout)
 	} else if ee, ok := err.(*exec.ExitError); ok {
@@ -141,7 +115,7 @@ func execCmd(timeout time.Duration, name string, args ...string) (string, error)
 		if msg == "" {
 			msg = ee.Error()
 		}
-		err = fmt.Errorf("%s: %s", name, msg)
+		err = fmt.Errorf("%s: %s", name, strings.TrimPrefix(msg, name+": "))
 	}
 	return string(out), err
 }
@@ -363,19 +337,84 @@ func cmdLogPath(id string) (string, error) {
 			return newestMatch(p), nil
 		}
 	}
-	for _, dir := range cmdLogDirs() {
-		if f := newestMatch(filepath.Join(dir, "*"+id+"*.out")); f != "" {
-			return f, nil
+	// Slurm forgets a job a few minutes after it ends, but the accounting
+	// database keeps its raw ID and the directory it was submitted from.
+	names := []string{id}
+	dirs := cmdLogDirs()
+	acct := firstNonEmptyLine(runCmd(8*time.Second, "sacct", "-j", id, "-X", "-n", "-P", "--format=JobIDRaw,WorkDir"))
+	if raw, work, ok := strings.Cut(acct, "|"); ok {
+		if raw != id && raw != "" {
+			names = append(names, raw)
 		}
+		dirs = append(dirs, projectLogDirs(work)...)
+	}
+	if f := findLog(dirs, names); f != "" {
+		return f, nil
+	}
+	// The job may have been submitted from elsewhere, such as $HOME. Try the
+	// projects of the other recent jobs.
+	dirs = nil
+	seen := map[string]bool{}
+	for _, work := range strings.Split(runCmd(8*time.Second, "sacct", "-S", "now-7days", "-X", "-n", "-P", "--format=WorkDir"), "\n") {
+		if !seen[work] {
+			seen[work] = true
+			dirs = append(dirs, projectLogDirs(work)...)
+		}
+	}
+	if f := findLog(dirs, names); f != "" {
+		return f, nil
 	}
 	return "", errors.New("no log found for " + id)
 }
 
+func projectLogDirs(work string) []string {
+	if work == "" {
+		return nil
+	}
+	var dirs []string
+	for _, sub := range []string{"cluster/slurm/logs", "logs", "output/logs", "output/logs/*", "."} {
+		dirs = append(dirs, filepath.Join(work, sub))
+	}
+	return dirs
+}
+
+func findLog(dirs, ids []string) string {
+	for _, id := range ids {
+		for _, dir := range dirs {
+			for _, ext := range []string{".out", ".log", ".err"} {
+				if f := newestIDMatch(dir, id, ext); f != "" {
+					return f
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// newestIDMatch finds the newest log named after a job. The ID must not be
+// part of a longer number: 100_1 must not match 100_12.
+func newestIDMatch(dir, id, ext string) string {
+	matches, _ := filepath.Glob(filepath.Join(dir, "*"+id+"*"+ext))
+	digit := func(s string, i int) bool { return i >= 0 && i < len(s) && s[i] >= '0' && s[i] <= '9' }
+	var exact []string
+	for _, m := range matches {
+		base := filepath.Base(m)
+		if i := strings.LastIndex(base, id); !digit(base, i-1) && !digit(base, i+len(id)) {
+			exact = append(exact, m)
+		}
+	}
+	return newestOf(exact)
+}
+
 func newestMatch(pattern string) string {
 	matches, err := filepath.Glob(pattern)
-	if err != nil || len(matches) == 0 {
+	if err != nil {
 		return ""
 	}
+	return newestOf(matches)
+}
+
+func newestOf(matches []string) string {
 	best := ""
 	var bestTime time.Time
 	for _, m := range matches {
@@ -391,14 +430,6 @@ func newestMatch(pattern string) string {
 	return best
 }
 
-func numericField(s string, idx int, sep byte) string {
-	parts := strings.Split(s, string(sep))
-	if idx < len(parts) {
-		return parts[idx]
-	}
-	return ""
-}
-
 func parseRangeSize(spec string) int {
 	if i := strings.IndexByte(spec, '%'); i >= 0 {
 		spec = spec[:i]
@@ -411,9 +442,11 @@ func parseRangeSize(spec string) int {
 		}
 		if i := strings.IndexByte(part, '-'); i >= 0 {
 			a, _ := strconv.Atoi(part[:i])
-			b, _ := strconv.Atoi(part[i+1:])
+			end, stepText, _ := strings.Cut(part[i+1:], ":")
+			b, _ := strconv.Atoi(end)
+			step, _ := strconv.Atoi(stepText)
 			if b >= a {
-				total += b - a + 1
+				total += (b-a)/max(1, step) + 1
 			}
 		} else {
 			total++
@@ -422,73 +455,13 @@ func parseRangeSize(spec string) int {
 	return total
 }
 
-func arrayInfo(id string) string {
-	out := runCmd(5*time.Second, "scontrol", "show", "job", id)
-	for _, tok := range strings.Fields(out) {
-		if strings.HasPrefix(tok, "ArrayTaskId=") {
-			v := strings.TrimPrefix(tok, "ArrayTaskId=")
-			if strings.ContainsAny(v, "-%,") {
-				return v
-			}
-		}
-	}
-	return ""
-}
-
 func depTarget(id string) string {
-	out := runCmd(5*time.Second, "scontrol", "show", "job", id)
-	for _, tok := range strings.Fields(out) {
-		if strings.HasPrefix(tok, "Dependency=") {
-			v := strings.TrimPrefix(tok, "Dependency=")
-			if i := strings.IndexByte(v, ':'); i >= 0 {
-				v = v[i+1:]
-			}
-			var b strings.Builder
-			for i := 0; i < len(v); i++ {
-				c := v[i]
-				if (c >= '0' && c <= '9') || c == '_' || c == '*' {
-					b.WriteByte(c)
-				} else {
-					break
-				}
-			}
-			return b.String()
+	for _, tok := range strings.Fields(runCmd(5*time.Second, "scontrol", "show", "job", id)) {
+		if v, ok := strings.CutPrefix(tok, "Dependency="); ok {
+			return parseDep(v)
 		}
 	}
 	return ""
-}
-
-func arrayDone(id string) int {
-	out := runCmd(5*time.Second, "sacct", "-j", id, "-X", "-n", "-P", "--format=JobID,State")
-	n := 0
-	prefix := id + "_"
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		if len(parts) < 2 {
-			continue
-		}
-		jid := parts[0]
-		state := parts[1]
-		if strings.HasPrefix(jid, prefix) && len(jid) > len(prefix) && allDigits(jid[len(prefix):]) && strings.HasPrefix(state, "COMPLETED") {
-			n++
-		}
-	}
-	return n
-}
-
-func allDigits(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // rawID returns the plain job ID of an array task. sstat and srun --jobid
@@ -501,47 +474,6 @@ func rawID(id string) string {
 		return raw
 	}
 	return id
-}
-
-func jobUsage(id, elapsed, cpus string) (mem string, cpu string) {
-	cpuCount, err := strconv.Atoi(cpus)
-	if err != nil || cpuCount <= 0 {
-		cpuCount = 1
-	}
-	es := elapsedSec(elapsed)
-	out := runCmd(5*time.Second, "sstat", "-j", id+".batch", "-n", "-P", "--format=AveCPU,MaxRSS")
-	var sum, n int64
-	var maxMem int64
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		parts := strings.Split(line, "|")
-		t := ""
-		rss := ""
-		if len(parts) > 0 {
-			t = strings.TrimSpace(parts[0])
-		}
-		if len(parts) > 1 {
-			rss = strings.TrimSpace(parts[1])
-		}
-		if t != "" && t != "0" {
-			sum += elapsedSec(t)
-			n++
-		}
-		if rss != "" && rss != "0" {
-			if mk := memKib(rss); mk > maxMem {
-				maxMem = mk
-			}
-		}
-	}
-	if maxMem > 0 {
-		mem = hbytes(maxMem)
-	}
-	if n > 0 && es > 0 {
-		cpu = fmt.Sprintf("%.1f/%d", float64(sum)/float64(n)/float64(es), cpuCount)
-	}
-	return mem, cpu
 }
 
 func taskOf(task, job string) bool {
@@ -566,6 +498,7 @@ func must(err error) {
 }
 
 func main() {
+	os.Setenv("SLURM_BITSTR_LEN", "0") // do not shorten array ranges with "..."
 	initColors(false)
 	args := os.Args[1:]
 	if len(args) == 0 {
@@ -575,8 +508,6 @@ func main() {
 	switch args[0] {
 	case "status", "dash":
 		cmdDashboard()
-	case "__keys":
-		cmdKeys()
 	case "q", "queue":
 		cmdQueue()
 	case "h", "hist", "history":
@@ -589,9 +520,11 @@ func main() {
 			n = v
 		}
 		cmdHistory(n)
+	case "f", "fail", "failed":
+		cmdFailed()
 	case "l", "log", "logs":
 		must(cmdLog(argOr(args, 1, "")))
-	case "w", "watch":
+	case "w", "watch", "tui":
 		sec := 5
 		if len(args) > 1 {
 			v, err := strconv.Atoi(args[1])

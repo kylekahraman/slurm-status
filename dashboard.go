@@ -10,128 +10,6 @@ import (
 	"time"
 )
 
-type jobGroup struct {
-	Key, Name, Left, Mem, Reason, Node, Part string
-	Elapsed, Cpus, FirstRaw, Range           string
-	Total, Run                               int
-	Arr                                      bool
-}
-
-type acctEntry struct {
-	ID, Name, State, Elapsed, ExitCode string
-}
-
-func isFailState(state string) bool {
-	for _, p := range []string{"FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL", "DEADLINE"} {
-		if strings.HasPrefix(state, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func loadDashboardGroups() (order, running, queued []string, groups map[string]*jobGroup, runN, pendN, runCpus int, runMem int64, err error) {
-	out, err := query(8*time.Second, "squeue", "--me", "-h", "-t", "R,PD", "-o", "%i|%j|%T|%M|%L|%m|%C|%r|%R|%P|%A")
-	groups = map[string]*jobGroup{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		f := strings.Split(line, "|")
-		for len(f) < 11 {
-			f = append(f, "")
-		}
-		id, name, state, elapsed, left, mem, cpus, reason, node, part := f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]
-		key := id
-		if i := strings.IndexByte(id, '_'); i >= 0 {
-			key = id[:i]
-		}
-		g := groups[key]
-		if g == nil {
-			g = &jobGroup{
-				Key: key, Name: name, Left: left, Mem: mem, Reason: reason,
-				Node: node, Part: part, Elapsed: elapsed, Cpus: cpus,
-			}
-			groups[key] = g
-			order = append(order, key)
-		}
-		if strings.Contains(id, "_") {
-			g.Arr = true
-		}
-		g.Total++
-		if state == "RUNNING" {
-			g.Run++
-			runN++
-			if n, err := strconv.Atoi(cpus); err == nil && n > 0 {
-				runCpus += n
-			}
-			runMem += memKib(reqmem(mem))
-			if g.FirstRaw == "" {
-				g.FirstRaw = f[10]
-				g.Elapsed = elapsed
-				g.Cpus = cpus
-			}
-		} else {
-			nPend := 1
-			if i := strings.IndexByte(id, '['); i >= 0 {
-				r := id[i+1:]
-				if j := strings.IndexByte(r, ']'); j >= 0 {
-					r = r[:j]
-				}
-				if j := strings.IndexByte(r, '%'); j >= 0 {
-					r = r[:j]
-				}
-				nPend = parseRangeSize(r)
-				if nPend < 1 {
-					nPend = 1
-				}
-			}
-			pendN += nPend
-		}
-	}
-	for _, key := range order {
-		g := groups[key]
-		if g.Arr {
-			g.Range = arrayInfo(key)
-			if total := parseRangeSize(g.Range); total > 0 {
-				g.Total = total
-			}
-		}
-		if g.Run > 0 {
-			running = append(running, key)
-		} else {
-			queued = append(queued, key)
-		}
-	}
-	return
-}
-
-func loadAcct() (done, cancels, fails int, failRows []acctEntry, err error) {
-	out, err := query(8*time.Second, "sacct", "-S", "today", "-X", "-n", "-P", "--format=JobID,JobName,State,Elapsed,ExitCode")
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		f := strings.Split(line, "|")
-		for len(f) < 5 {
-			f = append(f, "")
-		}
-		e := acctEntry{ID: f[0], Name: f[1], State: f[2], Elapsed: f[3], ExitCode: f[4]}
-		switch {
-		case strings.HasPrefix(e.State, "COMPLETED"):
-			done++
-		case strings.HasPrefix(e.State, "CANCELLED"):
-			if !strings.Contains(e.ID, "_") {
-				cancels++
-			}
-		case isFailState(e.State):
-			fails++
-			failRows = append(failRows, e)
-		}
-	}
-	return
-}
-
 func fsPaths() []string {
 	raw := os.Getenv("FS_PATHS")
 	if raw == "" {
@@ -159,60 +37,6 @@ func fsPaths() []string {
 		}
 	}
 	return paths
-}
-
-func readDiskSectors(devs map[string]bool) (readSec, writeSec int64) {
-	data, err := os.ReadFile("/proc/diskstats")
-	if err != nil {
-		return 0, 0
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 10 {
-			continue
-		}
-		if !devs[f[2]] {
-			continue
-		}
-		r, _ := strconv.ParseInt(f[5], 10, 64)
-		w, _ := strconv.ParseInt(f[9], 10, 64)
-		readSec += r
-		writeSec += w
-	}
-	return
-}
-
-func ioRate() (string, bool) {
-	if res, ok := cmdCache["ioRate"]; ok {
-		return res.out, true
-	}
-	if _, err := os.Stat("/proc/diskstats"); err != nil {
-		return "", false
-	}
-	entries, err := os.ReadDir("/sys/block")
-	if err != nil || len(entries) == 0 {
-		return "", false
-	}
-	devs := map[string]bool{}
-	for _, e := range entries {
-		devs[e.Name()] = true
-	}
-	r0, w0 := readDiskSectors(devs)
-	time.Sleep(time.Second)
-	r1, w1 := readDiskSectors(devs)
-	dr := (r1 - r0) * 512
-	dw := (w1 - w0) * 512
-	if dr < 0 {
-		dr = 0
-	}
-	if dw < 0 {
-		dw = 0
-	}
-	rate := fmt.Sprintf("r %s/s w %s/s", hbytesB(dr), hbytesB(dw))
-	if cmdCache != nil {
-		cmdCache["ioRate"] = cmdResult{out: rate}
-	}
-	return rate, true
 }
 
 func fsLine() string {
@@ -272,11 +96,7 @@ func fsLine() string {
 	if len(parts) == 0 {
 		return ""
 	}
-	line := dim("FS") + "  " + strings.Join(parts, " · ")
-	if rate, ok := ioRate(); ok {
-		line += " · io " + rate
-	}
-	return line
+	return strings.Join(parts, " · ")
 }
 
 func progressBar(done, total int) string {
@@ -305,165 +125,209 @@ func trunc(s string, n int) string {
 	return s
 }
 
-func renderDashboard(selected string, paused, watch bool) (string, error) {
-	_, running, queued, groups, runN, pendN, runCpus, runMem, queueErr := loadDashboardGroups()
-	doneN, cancelN, failN, fails, acctErr := loadAcct()
-	loadErr := errors.Join(queueErr, acctErr)
-	var b strings.Builder
-	now := time.Now().Format("15:04")
-
-	b.WriteString(dim("SLURM"))
-	if queueErr != nil {
-		fmt.Fprintf(&b, "  %s  ·  %s", now, red("queue unknown"))
-	} else {
-		fmt.Fprintf(&b, "  %s  ·  %d running  %d queued", now, runN, pendN)
-	}
-	if doneN > 0 {
-		fmt.Fprintf(&b, "  ·  %d done", doneN)
-	}
-	if failN > 0 {
-		b.WriteString("  ·  " + red(fmt.Sprintf("%d failed", failN)))
-	}
-	if cancelN > 0 {
-		b.WriteString("  ·  " + yellow(fmt.Sprintf("%d cancelled", cancelN)))
-	}
-	b.WriteByte('\n')
-	if loadErr != nil {
-		b.WriteString(red(loadErr.Error()) + "\n")
-	}
-	if line := fsLine(); line != "" {
-		b.WriteString(line + "\n")
-	}
-	if runN > 0 {
-		fmt.Fprintf(&b, "%s  %d tasks · %d cpus · %s RAM reserved\n", dim("REQ"), runN, runCpus, hbytes(runMem))
-	}
-
-	if len(running) > 0 {
-		b.WriteString("\n" + dim("RUNNING") + "\n")
-		fmt.Fprintf(&b, "  %-8s %-15s %-10s %8s %8s  %-9s %-6s %s\n", "JOBID", "NAME", "PARTITION", "ELAPSED", "LEFT", "MEM", "CPU", "DETAIL")
-		for _, key := range running {
-			g := groups[key]
-			mark := "  "
-			if selected != "" && selected == key {
-				mark = yellow("> ")
-			}
-			mem := reqmem(g.Mem)
-			usage, cpu := jobUsage(g.FirstRaw, g.Elapsed, g.Cpus)
-			if usage == "" {
-				usage = "?"
-			}
-			memVal := usage + "/" + mem
-			cpuField := fmt.Sprintf("%-6s", cpu)
-			if cpu != "" {
-				if v, err := strconv.ParseFloat(strings.SplitN(cpu, "/", 2)[0], 64); err == nil {
-					switch {
-					case v < 0.05:
-						cpuField = red(cpuField)
-					case v < 0.4:
-						cpuField = yellow(cpuField)
-					default:
-						cpuField = green(cpuField)
-					}
-				}
-			}
-			if g.Total > 1 {
-				doneTasks := arrayDone(key)
-				if g.Total < doneTasks+g.Run {
-					g.Total = doneTasks + g.Run
-				}
-				bar := progressBar(doneTasks, g.Total)
-				label := g.Name
-				if g.Range != "" {
-					label += "[" + strings.SplitN(g.Range, "%", 2)[0] + "]"
-				}
-				fmt.Fprintf(&b, "%s%-8s %-15s %-10s %8s %8s  %-9s %s %s · %d run\n",
-					mark, key, trunc(label, 15), g.Part, g.Elapsed, g.Left, memVal, cpuField, green(bar), g.Run)
-			} else {
-				fmt.Fprintf(&b, "%s%-8s %-15s %-10s %8s %8s  %-9s %s %s\n",
-					mark, key, trunc(g.Name, 15), g.Part, g.Elapsed, g.Left, memVal, cpuField, g.Node)
-			}
-		}
-	}
-
-	if len(queued) > 0 {
-		b.WriteString("\n" + dim("QUEUED") + "\n")
-		fmt.Fprintf(&b, "  %-8s %-18s %-9s %8s  %s\n", "JOBID", "NAME", "PARTITION", "MEM", "WAITING")
-		for _, key := range queued {
-			g := groups[key]
-			mark := "  "
-			if selected != "" && selected == key {
-				mark = yellow("> ")
-			}
-			label := g.Name
-			if g.Total > 1 && g.Range != "" {
-				label += "[" + strings.SplitN(g.Range, "%", 2)[0] + "]"
-			}
-			reason := g.Reason
-			if dep := depTarget(key); dep != "" {
-				reason = "after " + strings.TrimSuffix(dep, "_*")
-				if strings.Contains(dep, "_") {
-					reason += " (all tasks)"
-				}
-			}
-			fmt.Fprintf(&b, "%s%-8s %-18s %-9s %8s  %s\n",
-				mark, key, trunc(label, 18), g.Part, reqmem(g.Mem), reason)
-		}
-	}
-
-	if failN > 0 {
-		show := envInt("FAIL_SHOW", 5)
-		if show == 0 {
-			show = 5
-		}
-		start := 0
-		if failN > show {
-			start = failN - show
-		}
-		fmt.Fprintf(&b, "\n%s (%d)\n", dim("FAILED TODAY"), failN)
-		for _, e := range fails[start:] {
-			mark := "  "
-			if selected != "" && selected == e.ID {
-				mark = yellow("> ")
-			}
-			st := strings.Fields(e.State)
-			state := ""
-			if len(st) > 0 {
-				state = st[0]
-			}
-			stateField := red(fmt.Sprintf("%-10s", state))
-			if e.ExitCode == "" {
-				e.ExitCode = "?"
-			}
-			fmt.Fprintf(&b, "%s%-10s %-18s %s %-9s exit %s\n",
-				mark, e.ID, trunc(e.Name, 18), stateField, e.Elapsed, e.ExitCode)
-		}
-		if failN > show {
-			fmt.Fprintf(&b, "  %s... %d more: slurm h%s\n", dim(""), failN-show, "")
-		}
-	}
-
-	if watch {
-		if paused {
-			b.WriteString("\n" + dim(" q quit  r refresh  p resume  j/k move  l log  i io  y why  ") + yellow("PAUSED") + "\n")
-		} else {
-			b.WriteString("\n" + dim(" q quit  r refresh  p pause  j/k move  l log  i io  y why ") + "\n")
-		}
-	} else {
-		b.WriteString("\n" + dim(" slurm l  follow log   slurm w  watch   slurm h  history ") + "\n")
-	}
-	return b.String(), loadErr
+// row is one dashboard line. Rows with an id can be selected in the TUI.
+type row struct {
+	text, id string
+	array    bool
 }
 
-func cmdKeys() {
-	for _, k := range watchKeys() {
-		fmt.Println(k)
+func headerLines(s *snapshot) []string {
+	line := dim("SLURM") + "  " + time.Now().Format("15:04")
+	if s.queueErr != nil && s.queueAt.IsZero() || s.queueErr != nil && s.groups == nil {
+		line += "  ·  " + red("queue unknown")
+	} else {
+		line += fmt.Sprintf("  ·  %d running  %d queued", s.runN, s.pendN)
 	}
+	var past []string
+	if s.doneN > 0 {
+		past = append(past, fmt.Sprintf("%d done", s.doneN))
+	}
+	if n := len(s.fails); n > 0 {
+		past = append(past, red(fmt.Sprintf("%d failed", n)))
+	}
+	if s.cancelN > 0 {
+		past = append(past, yellow(fmt.Sprintf("%d cancelled", s.cancelN)))
+	}
+	if len(past) > 0 {
+		line += "  ·  24 h: " + strings.Join(past, ", ")
+	}
+	lines := []string{line}
+	if err := s.queueErr; err != nil {
+		msg := err.Error()
+		if s.groups != nil {
+			msg += " (queue as of " + s.queueAt.Format("15:04:05") + ")"
+		}
+		lines = append(lines, red(msg))
+	}
+	if s.acctErr != nil {
+		lines = append(lines, red(s.acctErr.Error()))
+	}
+	if s.fs != "" {
+		fs := dim("FS") + "  " + s.fs
+		if s.io != "" {
+			fs += " · " + s.io
+		}
+		lines = append(lines, fs)
+	}
+	if s.runN > 0 {
+		lines = append(lines, fmt.Sprintf("%s  %d tasks · %d cpus · %s RAM reserved", dim("REQ"), s.runN, s.cpus, hbytes(s.runMem)))
+	}
+	return lines
+}
+
+// memField colours used/requested memory by how close the job is to its limit.
+func memField(rss int64, req string, width int) string {
+	used := hbytes(rss)
+	if used == "" {
+		used = "?"
+	}
+	field := fmt.Sprintf("%-*s", width, used+"/"+req)
+	if limit := memKib(req); limit > 0 {
+		switch pct := rss * 100 / limit; {
+		case pct >= 90:
+			return red(field)
+		case pct >= 75:
+			return yellow(field)
+		}
+	}
+	return field
+}
+
+func cpuField(u usage, sampled bool, cpus int) string {
+	if !sampled {
+		return fmt.Sprintf("%-7s", "")
+	}
+	field := fmt.Sprintf("%-7s", fmt.Sprintf("%.1f/%d", u.Cores, max(1, cpus)))
+	switch {
+	case u.Cores < 0.05:
+		return red(field)
+	case u.Cores < 0.4:
+		return yellow(field)
+	}
+	return green(field)
+}
+
+// leftSec makes unlimited jobs sort last.
+func leftSec(left string) int64 {
+	if left == "" || left[0] < '0' || left[0] > '9' {
+		return 1 << 62
+	}
+	return elapsedSec(left)
+}
+
+func failRow(e acctEntry) row {
+	return row{id: e.ID, text: fmt.Sprintf("%-11s %-18s %s %-10s %-9s %s",
+		e.ID, trunc(e.Name, 18), red(fmt.Sprintf("%-10s", trunc(e.State, 10))), e.Elapsed, "exit "+e.ExitCode, endTime(e.End))}
+}
+
+// bodyRows builds the job tables. failLimit 0 lists every failure.
+func bodyRows(s *snapshot, failLimit int) []row {
+	var rows []row
+	section := func(title, head string) {
+		if len(rows) > 0 {
+			rows = append(rows, row{})
+		}
+		rows = append(rows, row{text: dim(title)})
+		if head != "" {
+			rows = append(rows, row{text: dim(head)})
+		}
+	}
+	first := true
+	for _, g := range s.groups {
+		if g.Run == 0 {
+			continue
+		}
+		if first {
+			section("RUNNING", fmt.Sprintf("%-8s %-18s %-10s %10s %10s  %-11s %-7s %s", "JOBID", "NAME", "PARTITION", "ELAPSED", "LEFT", "MEM", "CPU", "DETAIL"))
+			first = false
+		}
+		t := g.Tasks[0]
+		for _, other := range g.Tasks[1:] {
+			if leftSec(other.Left) < leftSec(t.Left) {
+				t = other
+			}
+		}
+		detail := t.Node
+		if g.Total > 1 {
+			detail = green(progressBar(g.Done, g.Total)) + fmt.Sprintf(" · %d run", g.Run)
+			if g.Pend > 0 {
+				detail += fmt.Sprintf(" · %d wait", g.Pend)
+			}
+			if g.Failed > 0 {
+				detail += " · " + red(fmt.Sprintf("%d failed", g.Failed))
+			}
+		}
+		rows = append(rows, row{id: g.Key, array: g.isArray(), text: fmt.Sprintf("%-8s %-18s %-10s %10s %10s  %s %s %s",
+			g.Key, trunc(g.Name, 18), trunc(g.Part, 10), t.Elapsed, t.Left, memField(g.Usage.RSS, g.Mem, 11), cpuField(g.Usage, g.Sampled > 0, g.Cpus), detail)})
+	}
+	first = true
+	for _, g := range s.groups {
+		if g.Run > 0 {
+			continue
+		}
+		if first {
+			section("QUEUED", fmt.Sprintf("%-8s %-18s %-10s %8s  %s", "JOBID", "NAME", "PARTITION", "MEM", "WAITING"))
+			first = false
+		}
+		label := g.Name
+		if g.Range != "" {
+			label += "[" + g.Range + "]"
+		}
+		reason := g.Reason
+		if g.Dep != "" {
+			reason = "after " + strings.TrimSuffix(g.Dep, "_*")
+			if strings.HasSuffix(g.Dep, "_*") {
+				reason += " (all tasks)"
+			}
+		}
+		rows = append(rows, row{id: g.Key, array: g.isArray(), text: fmt.Sprintf("%-8s %-18s %-10s %8s  %s",
+			g.Key, trunc(label, 18), trunc(g.Part, 10), g.Mem, reason)})
+	}
+	if n := len(s.fails); n > 0 {
+		section(fmt.Sprintf("FAILED, LAST 24 H (%d)", n), "")
+		for i, e := range s.fails {
+			if failLimit > 0 && i == failLimit {
+				rows = append(rows, row{text: dim(fmt.Sprintf("... %d more: slurm f", n-i))})
+				break
+			}
+			rows = append(rows, failRow(e))
+		}
+	}
+	return rows
+}
+
+func (g *jobGroup) isArray() bool {
+	return g.Range != "" || g.Total > 1 || len(g.Tasks) > 0 && strings.Contains(g.Tasks[0].ID, "_")
+}
+
+// endTime shortens a Slurm timestamp to 15:04, or to Mon 15:04 on another day.
+func endTime(end string) string {
+	t, err := time.ParseInLocation("2006-01-02T15:04:05", end, time.Local)
+	if err != nil {
+		return "-"
+	}
+	if t.Format(time.DateOnly) == time.Now().Format(time.DateOnly) {
+		return t.Format("15:04")
+	}
+	return t.Format("Mon 15:04")
 }
 
 func cmdDashboard() {
-	out, err := renderDashboard("", false, false)
-	fmt.Print(out)
-	if err != nil {
+	s := takeSnapshot(nil, "", false)
+	var b strings.Builder
+	for _, line := range headerLines(s) {
+		b.WriteString(line + "\n")
+	}
+	b.WriteByte('\n')
+	for _, r := range bodyRows(s, max(1, envInt("FAIL_SHOW", 5))) {
+		if r.text != "" {
+			b.WriteString("  " + r.text)
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("\n" + dim(" slurm w  live view   slurm l  follow log   slurm f  failures ") + "\n")
+	fmt.Print(b.String())
+	if errors.Join(s.queueErr, s.acctErr) != nil {
 		os.Exit(1)
 	}
 }

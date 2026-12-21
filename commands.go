@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -37,37 +38,26 @@ func cmdQueue() {
 }
 
 func cmdHistory(n int) {
-	fmt.Printf("%-12s %-20s %-9s %-11s %-10s %s\n", "JOBID", "NAME", "PARTITION", "STATE", "ELAPSED", "END")
-	out, err := query(8*time.Second, "sacct", "-S", "today", "-X", "-n", "-P", "--format=JobID,JobName%20,Partition,State,Elapsed,End")
+	rows, err := loadAcct()
 	must(err)
-	lines := []string{}
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line != "" {
-			lines = append(lines, line)
-		}
+	fmt.Printf("%-12s %-20s %-10s %-11s %-10s %s\n", "JOBID", "NAME", "PARTITION", "STATE", "ELAPSED", "END")
+	rows = rows[max(0, len(rows)-n):]
+	for i := len(rows) - 1; i >= 0; i-- {
+		e := rows[i]
+		fmt.Printf("%-12s %-20s %-10s %-11s %-10s %s\n",
+			trunc(e.ID, 12), trunc(e.Name, 20), trunc(e.Part, 10), e.State, e.Elapsed, endTime(e.End))
 	}
-	if n < len(lines) {
-		lines = lines[len(lines)-n:]
+}
+
+func cmdFailed() {
+	rows, err := loadAcct()
+	must(err)
+	fails := failedEntries(rows)
+	if len(fails) == 0 {
+		fmt.Println("no failed jobs in the last 24 hours")
 	}
-	for i := len(lines) - 1; i >= 0; i-- {
-		f := strings.Split(lines[i], "|")
-		for len(f) < 6 {
-			f = append(f, "")
-		}
-		id, name, part, state, elapsed, end := f[0], f[1], f[2], f[3], f[4], f[5]
-		if sf := strings.Fields(state); len(sf) > 0 {
-			state = sf[0]
-		}
-		if end == "Unknown" || end == "" {
-			end = "-"
-		} else if idx := strings.IndexByte(end, 'T'); idx >= 0 {
-			end = end[idx+1:]
-		}
-		if len(end) > 5 {
-			end = end[:5]
-		}
-		fmt.Printf("%-12s %-20s %-9s %-11s %-10s %s\n",
-			trunc(id, 12), trunc(name, 20), trunc(part, 9), state, elapsed, end)
+	for _, e := range fails {
+		fmt.Println(failRow(e).text)
 	}
 }
 
@@ -91,7 +81,7 @@ func newestRunningID() string {
 }
 
 func newestTodayID() string {
-	out := runCmd(5*time.Second, "sacct", "-S", "today", "-X", "-n", "-P", "--format=JobID,End")
+	out := runCmd(5*time.Second, "sacct", "-S", "now-24hours", "-X", "-n", "-P", "--format=JobID,End")
 	bestID, bestKey := "", ""
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
@@ -116,7 +106,7 @@ func cmdLog(id string) error {
 			id = newestTodayID()
 		}
 		if id == "" {
-			return errors.New("no running or completed job today")
+			return errors.New("no running or completed job in the last 24 hours")
 		}
 		fmt.Printf("%s%s%s\n", dim("newest job: "), id, resetIfColors())
 	}
@@ -125,11 +115,12 @@ func cmdLog(id string) error {
 		return fmt.Errorf("no log found for %s; set SLURM_LOG_DIRS or LOG_DIRS in %s", id, configPath())
 	}
 	fmt.Println(dim(filepathBase(f)))
-	tail := exec.Command("tail", "-n", "40", "-F", "--", f)
-	tail.Stdin = os.Stdin
-	tail.Stdout = os.Stdout
-	tail.Stderr = os.Stderr
-	return tail.Run()
+	tail, err := exec.LookPath("tail")
+	if err != nil {
+		return err
+	}
+	// Become tail, so that ending this command never leaves one behind.
+	return syscall.Exec(tail, []string{"tail", "-n", "40", "-F", "--", f}, os.Environ())
 }
 
 func resetIfColors() string {
@@ -344,25 +335,23 @@ func taskNames(filter ...string) map[string]string {
 
 func sampleSstat(ids []string, names map[string]string) map[string]sampleTask {
 	res := map[string]sampleTask{}
-	for _, id := range ids {
-		out := runCmd(10*time.Second, "sstat", "-a", "-j", id, "-P", "-n", "--format=JobID,AveCPU,MaxRSS")
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			if line == "" {
-				continue
-			}
-			f := strings.Split(line, "|")
-			if len(f) < 3 || f[0] == "" {
-				continue
-			}
-			cpu := elapsedSec(f[1])
-			mem := memKib(f[2])
-			jid := f[0]
-			raw, step, _ := strings.Cut(jid, ".")
-			if shown, ok := names[raw]; ok {
-				jid = shown + "." + step
-			}
-			res[jid] = sampleTask{cpu: cpu, mem: mem}
+	out := runCmd(15*time.Second, "sstat", "-a", "-j", strings.Join(ids, ","), "-P", "-n", "--format=JobID,AveCPU,MaxRSS")
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
 		}
+		f := strings.Split(line, "|")
+		if len(f) < 3 || f[0] == "" {
+			continue
+		}
+		cpu := elapsedSec(f[1])
+		mem := memKib(f[2])
+		jid := f[0]
+		raw, step, _ := strings.Cut(jid, ".")
+		if shown, ok := names[raw]; ok {
+			jid = shown + "." + step
+		}
+		res[jid] = sampleTask{cpu: cpu, mem: mem}
 	}
 	return res
 }
@@ -486,15 +475,14 @@ func cmdPs(want string, interval int) error {
 
 	fmt.Fprintf(&b, "\n%s  %s  ·  %ds sample\n", dim("RUNNING"), time.Now().Format("15:04"), interval)
 	fmt.Fprintf(&b, "  %-8s %-16s %-9s %6s %5s %8s %8s\n", "JOBID", "NAME", "PARTITION", "TASKS", "BUSY", "PEAK", "CORES")
+	queue := map[string]*jobGroup{}
+	for _, g := range parseQueue(runCmd(8*time.Second, "squeue", "--me", "-h", "-t", "R", "-o", queueFormat)) {
+		queue[g.Key] = g
+	}
 	for _, id := range idSet {
-		line := firstNonEmptyLine(runCmd(5*time.Second, "squeue", "-h", "-j", id, "-o", "%j|%P|%L"))
 		name, part := "", "?"
-		if line != "" {
-			f := strings.Split(line, "|")
-			for len(f) < 3 {
-				f = append(f, "")
-			}
-			name, part = f[0], f[1]
+		if g := queue[id]; g != nil {
+			name, part = g.Name, g.Part
 		}
 		tasks, busy := 0, 0
 		var total, memmax int64
@@ -657,11 +645,12 @@ func cmdDirs() {
 }
 
 func cmdHelp() {
-	fmt.Print(`slurm              dashboard: running, queued, failures today
+	fmt.Print(`slurm              dashboard: running, queued, recent failures
 slurm q            queue, one line per job
-slurm h [n]        recent jobs today (default 15)
+slurm h [n]        jobs of the last 24 hours (default 15)
+slurm f            every failed job of the last 24 hours
 slurm l [id]       follow the log of a job or array task
-slurm w [sec]      live dashboard (default 5 s)
+slurm w [sec]      live view with logs, array tasks and cancel (default 5 s)
 slurm why <id>     why a job is pending, or how it ended
 slurm ps [id] [s]  CPU cores in use and memory per task (default: all, 10 s)
 slurm io <id>      live memory, disk I/O, log growth

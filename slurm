@@ -344,14 +344,27 @@ cmd_log() {
 }
 
 cmd_watch() {
-    local sec=${1:-5} key rc
+    local sec=${1:-5} key rc frame i nprev ncur
+    local -a prev=() cur=()
     [[ $sec =~ ^[0-9]+$ ]] || die "usage: slurm w [seconds]"
     printf '\033[?25l'
     trap 'printf "\033[?25h"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    printf '\033[H\033[2J'
     while :; do
-        printf '\033[H'
-        SLURM_WATCH=1 "$SELF"
-        printf '\033[J'
+        frame=$(SLURM_WATCH=1 "$SELF")
+        mapfile -t cur <<<"$frame"
+        ncur=${#cur[@]}
+        nprev=${#prev[@]}
+        for ((i = 0; i < ncur || i < nprev; i++)); do
+            if ((i >= ncur)); then
+                printf '\033[%d;1H\033[2K' "$((i + 1))"
+            elif ((i >= nprev)) || [[ ${cur[i]} != "${prev[i]}" ]]; then
+                printf '\033[%d;1H\033[2K%s' "$((i + 1))" "${cur[i]}"
+            fi
+        done
+        prev=("${cur[@]}")
         if [ ! -t 0 ]; then
             sleep "$sec"
             continue

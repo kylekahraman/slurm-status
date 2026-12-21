@@ -64,7 +64,8 @@ disk rate.
 `slurm w` refreshes every 5 s by default. Keys:
 
 - `q` quit, `r` refresh now, `p` pause or resume
-- `j`/`k` or arrow keys move the `>` selection between running and queued jobs
+- `j`/`k` or arrow keys move the `>` selection between running, queued, and
+  failed jobs shown in the table
 - `l` show the last log lines, `i` show `slurm io`, `y` show `slurm why` for
   the selected job; press any key to return
 

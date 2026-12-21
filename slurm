@@ -135,7 +135,7 @@ progress() {  # done total -> "[####....] done/total"
 
 cmd_dashboard() {
     local now rows line base range id name state elapsed left mem cpus reason node
-    local key total done_n usage bar label dep cpu c memval mark
+    local key total done_n usage bar label dep cpu c memval mark exitcode
     local -a order=() running=() queued=() fails=() acct_rows=()
     local run_n=0 pend_n=0 fail_n=0 run_cpus=0 run_mem=0
 
@@ -198,9 +198,9 @@ cmd_dashboard() {
 
     local done_n_total=0
     local -a cancels=()
-    mapfile -t acct_rows < <(sacct -S today -X -n -P --format=JobID,JobName,State,Elapsed 2>/dev/null)
+    mapfile -t acct_rows < <(sacct -S today -X -n -P --format=JobID,JobName,State,Elapsed,ExitCode 2>/dev/null)
     for line in "${acct_rows[@]}"; do
-        IFS='|' read -r id name state elapsed <<<"$line"
+        IFS='|' read -r id name state elapsed exitcode <<<"$line"
         case $state in
             COMPLETED*)
                 done_n_total=$((done_n_total + 1))
@@ -283,15 +283,19 @@ cmd_dashboard() {
     fi
 
     if ((fail_n > 0)); then
-        printf '\n%sFAILED TODAY%s\n' "$CD" "$C0"
-        local fail_start=0
-        ((fail_n > 3)) && fail_start=$((fail_n - 3))
-        for line in "${fails[@]:fail_start}"; do
-            IFS='|' read -r id name state elapsed <<<"$line"
-            printf '  %-10s %-18s %s%-11s%s %s\n' \
-                "$id" "${name:0:18}" "$CR" "${state%% *}" "$C0" "$elapsed"
+        local fail_show=${FAIL_SHOW:-5} fail_start=0 fail_i
+        [[ $fail_show =~ ^[0-9]+$ ]] || fail_show=5
+        printf '\n%sFAILED TODAY (%d)%s\n' "$CD" "$fail_n" "$C0"
+        ((fail_n > fail_show)) && fail_start=$((fail_n - fail_show))
+        for ((fail_i = fail_start; fail_i < fail_n; fail_i++)); do
+            line=${fails[$fail_i]}
+            IFS='|' read -r id name state elapsed exitcode <<<"$line"
+            mark='  '
+            [[ -n ${SLURM_SELECTED:-} && $id == "$SLURM_SELECTED" ]] && mark="${CY}>${C0} "
+            printf '%s%-10s %-18s %s%-10s%s %-9s exit %s\n' \
+                "$mark" "$id" "${name:0:18}" "$CR" "${state%% *}" "$C0" "$elapsed" "${exitcode:-?}"
         done
-        ((fail_n > 3)) && printf '  %s... %d more: slurm h%s\n' "$CD" "$((fail_n - 3))" "$C0"
+        ((fail_n > fail_show)) && printf '  %s... %d more: slurm h%s\n' "$CD" "$((fail_n - fail_show))" "$C0"
     fi
 
     if [[ -n ${SLURM_WATCH:-} ]]; then
@@ -305,9 +309,9 @@ cmd_dashboard() {
     fi
 }
 
-cmd_keys() {  # ordered job keys, running first then queued, same grouping as dashboard
-    local line id state key
-    local -a order=() running=() queued=() rows=()
+cmd_keys() {  # ordered job keys matching dashboard rows: running, queued, failed
+    local line id name state elapsed exitcode key fail_show fail_start fail_i
+    local -a order=() running=() queued=() fails=() rows=()
     local -A seen=() grun=()
     mapfile -t rows < <(squeue --me -h -t R,PD -o "%i|%T" 2>/dev/null)
     for line in "${rows[@]}"; do
@@ -323,8 +327,22 @@ cmd_keys() {  # ordered job keys, running first then queued, same grouping as da
     for key in "${order[@]}"; do
         if ((grun[$key])); then running+=("$key"); else queued+=("$key"); fi
     done
+    while IFS='|' read -r id name state elapsed exitcode; do
+        case $state in
+            FAILED* | TIMEOUT* | OUT_OF_MEMORY* | NODE_FAIL* | BOOT_FAIL* | DEADLINE*)
+                fails+=("$id")
+                ;;
+        esac
+    done < <(sacct -S today -X -n -P --format=JobID,JobName,State,Elapsed,ExitCode 2>/dev/null)
+    fail_show=${FAIL_SHOW:-5}
+    [[ $fail_show =~ ^[0-9]+$ ]] || fail_show=5
+    fail_start=0
+    ((${#fails[@]} > fail_show)) && fail_start=$((${#fails[@]} - fail_show))
     ((${#running[@]})) && printf '%s\n' "${running[@]}"
     ((${#queued[@]})) && printf '%s\n' "${queued[@]}"
+    for ((fail_i = fail_start; fail_i < ${#fails[@]}; fail_i++)); do
+        printf '%s\n' "${fails[$fail_i]}"
+    done
 }
 
 cmd_queue() {
@@ -382,10 +400,12 @@ cmd_log() {
 }
 
 cmd_watch() {
-    local sec=${1:-5} key rc frame i nprev ncur paused=0 wait
+    local sec=${1:-5} key rc frame i nprev ncur paused=0 wait rows
     local sel_idx=0 sel_key='' b c f out found
     local -a prev=() cur=() jobs=()
     [[ $sec =~ ^[0-9]+$ ]] || die "usage: slurm w [seconds]"
+    rows=$(tput lines 2>/dev/null || echo 24)
+    [[ $rows =~ ^[0-9]+$ ]] || rows=24
     printf '\033[?25l'
     trap 'printf "\033[?25h"' EXIT
     trap 'exit 130' INT
@@ -421,14 +441,19 @@ cmd_watch() {
         mapfile -t cur <<<"$frame"
         ncur=${#cur[@]}
         nprev=${#prev[@]}
-        for ((i = 0; i < ncur || i < nprev; i++)); do
-            if ((i >= ncur)); then
-                printf '\033[%d;1H\033[2K' "$((i + 1))"
-            elif ((i >= nprev)) || [[ ${cur[i]} != "${prev[i]}" ]]; then
-                printf '\033[%d;1H\033[2K%s' "$((i + 1))" "${cur[i]}"
-            fi
-        done
-        prev=("${cur[@]}")
+        if ((ncur >= rows || nprev >= rows)); then
+            printf '\033[H\033[2J%s\n' "$frame"
+            prev=()
+        else
+            for ((i = 0; i < ncur || i < nprev; i++)); do
+                if ((i >= ncur)); then
+                    printf '\033[%d;1H\033[2K' "$((i + 1))"
+                elif ((i >= nprev)) || [[ ${cur[i]} != "${prev[i]}" ]]; then
+                    printf '\033[%d;1H\033[2K%s' "$((i + 1))" "${cur[i]}"
+                fi
+            done
+            prev=("${cur[@]}")
+        fi
         if [ ! -t 0 ]; then
             sleep "$sec"
             continue

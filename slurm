@@ -135,9 +135,9 @@ progress() {  # done total -> "[####....] done/total"
 
 cmd_dashboard() {
     local now rows line base range id name state elapsed left mem cpus reason node
-    local key total done_n usage bar label dep cpu c cpuf memval
+    local key total done_n usage bar label dep cpu c memval mark
     local -a order=() running=() queued=() fails=() acct_rows=()
-    local run_n=0 pend_n=0 fail_n=0
+    local run_n=0 pend_n=0 fail_n=0 run_cpus=0 run_mem=0
 
     now=$(date +%H:%M)
     mapfile -t rows < <(squeue --me -h -t R,PD -o "%i|%j|%T|%M|%L|%m|%C|%r|%R|%P" 2>/dev/null)
@@ -164,6 +164,10 @@ cmd_dashboard() {
         if [[ $state == RUNNING ]]; then
             g_run[$key]=$((g_run[$key] + 1))
             run_n=$((run_n + 1))
+            if [[ $cpus =~ ^[0-9]+$ ]]; then
+                run_cpus=$((run_cpus + cpus))
+            fi
+            run_mem=$((run_mem + $(mem_kib "$(reqmem "$mem")")))
             if [[ -z ${g_first[$key]:-} ]]; then
                 g_first[$key]=$id
                 g_elapsed[$key]=$elapsed
@@ -216,6 +220,10 @@ cmd_dashboard() {
     ((cancel_n > 0)) && printf '  ·  %s%d cancelled%s' "$CY" "$cancel_n" "$C0"
     printf '\n'
     fs_line
+    if ((run_n > 0)); then
+        printf '%sREQ%s  %d tasks · %d cpus · %s RAM reserved\n' \
+            "$CD" "$C0" "$run_n" "$run_cpus" "$(hbytes "$run_mem")"
+    fi
 
     if ((${#running[@]})); then
         printf '\n%sRUNNING%s\n' "$CD" "$C0"
@@ -223,6 +231,8 @@ cmd_dashboard() {
         for key in "${running[@]}"; do
             left=${g_left[$key]}
             mem=$(reqmem "${g_mem[$key]}")
+            mark='  '
+            [[ -n ${SLURM_SELECTED:-} && $key == "$SLURM_SELECTED" ]] && mark="${CY}>${C0} "
             IFS='|' read -r usage cpu < <(
                 job_usage "${g_first[$key]}" "${g_elapsed[$key]:-0}" "${g_cpus[$key]:-1}"
             )
@@ -241,12 +251,12 @@ cmd_dashboard() {
                 bar=$(progress "$done_n" "${g_total[$key]}")
                 label=${g_name[$key]}
                 [[ -n ${g_range[$key]} ]] && label+="[${g_range[$key]%%%*}]"
-                printf '  %-8s %-15s %-10s %8s %8s  %-9s %s%-6s%s %s%s · %d run%s\n' \
-                    "$key" "${label:0:15}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
+                printf '%s%-8s %-15s %-10s %8s %8s  %-9s %s%-6s%s %s%s · %d run%s\n' \
+                    "$mark" "$key" "${label:0:15}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
                     "$c" "$cpu" "$C0" "$CG" "$bar" "${g_run[$key]}" "$C0"
             else
-                printf '  %-8s %-15s %-10s %8s %8s  %-9s %s%-6s%s %s\n' \
-                    "$key" "${g_name[$key]:0:15}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
+                printf '%s%-8s %-15s %-10s %8s %8s  %-9s %s%-6s%s %s\n' \
+                    "$mark" "$key" "${g_name[$key]:0:15}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
                     "$c" "$cpu" "$C0" "${g_node[$key]}"
             fi
         done
@@ -265,8 +275,10 @@ cmd_dashboard() {
             else
                 reason=${g_reason[$key]}
             fi
-            printf '  %-8s %-18s %-9s %8s  %s\n' \
-                "$key" "${label:0:18}" "${g_part[$key]}" "$(reqmem "${g_mem[$key]}")" "$reason"
+            mark='  '
+            [[ -n ${SLURM_SELECTED:-} && $key == "$SLURM_SELECTED" ]] && mark="${CY}>${C0} "
+            printf '%s%-8s %-18s %-9s %8s  %s\n' \
+                "$mark" "$key" "${label:0:18}" "${g_part[$key]}" "$(reqmem "${g_mem[$key]}")" "$reason"
         done
     fi
 
@@ -284,13 +296,35 @@ cmd_dashboard() {
 
     if [[ -n ${SLURM_WATCH:-} ]]; then
         if [[ ${SLURM_PAUSED:-0} == 1 ]]; then
-            printf '\n%s q quit   r refresh   p resume   %sPAUSED%s\n' "$CD" "$CY" "$C0"
+            printf '\n%s q quit  r refresh  p resume  j/k move  l log  i io  y why  %sPAUSED%s\n' "$CD" "$CY" "$C0"
         else
-            printf '\n%s q quit   r refresh   p pause %s\n' "$CD" "$C0"
+            printf '\n%s q quit  r refresh  p pause  j/k move  l log  i io  y why %s\n' "$CD" "$C0"
         fi
     else
         printf '\n%s slurm l  follow log   slurm w  watch   slurm h  history %s\n' "$CD" "$C0"
     fi
+}
+
+cmd_keys() {  # ordered job keys, running first then queued, same grouping as dashboard
+    local line id state key
+    local -a order=() running=() queued=() rows=()
+    local -A seen=() grun=()
+    mapfile -t rows < <(squeue --me -h -t R,PD -o "%i|%T" 2>/dev/null)
+    for line in "${rows[@]}"; do
+        IFS='|' read -r id state <<<"$line"
+        key=${id%%_*}
+        if [[ -z ${seen[$key]:-} ]]; then
+            seen[$key]=1
+            order+=("$key")
+            grun[$key]=0
+        fi
+        [[ $state == RUNNING ]] && grun[$key]=1
+    done
+    for key in "${order[@]}"; do
+        if ((grun[$key])); then running+=("$key"); else queued+=("$key"); fi
+    done
+    ((${#running[@]})) && printf '%s\n' "${running[@]}"
+    ((${#queued[@]})) && printf '%s\n' "${queued[@]}"
 }
 
 cmd_queue() {
@@ -349,7 +383,8 @@ cmd_log() {
 
 cmd_watch() {
     local sec=${1:-5} key rc frame i nprev ncur paused=0 wait
-    local -a prev=() cur=()
+    local sel_idx=0 sel_key='' b c f out found
+    local -a prev=() cur=() jobs=()
     [[ $sec =~ ^[0-9]+$ ]] || die "usage: slurm w [seconds]"
     printf '\033[?25l'
     trap 'printf "\033[?25h"' EXIT
@@ -357,10 +392,31 @@ cmd_watch() {
     trap 'exit 143' TERM
     printf '\033[H\033[2J'
     while :; do
-        if ((paused)); then
-            frame=$(SLURM_PAUSED=1 SLURM_WATCH=1 "$SELF")
+        mapfile -t jobs < <("$SELF" __keys 2>/dev/null)
+        if ((${#jobs[@]} == 0)); then
+            sel_idx=0
+            sel_key=''
         else
-            frame=$(SLURM_WATCH=1 "$SELF")
+            found=0
+            if [[ -n $sel_key ]]; then
+                for ((i = 0; i < ${#jobs[@]}; i++)); do
+                    if [[ ${jobs[i]} == "$sel_key" ]]; then
+                        sel_idx=$i
+                        found=1
+                        break
+                    fi
+                done
+            fi
+            if ((!found)); then
+                ((sel_idx >= ${#jobs[@]})) && sel_idx=$((${#jobs[@]} - 1))
+                ((sel_idx < 0)) && sel_idx=0
+                sel_key=${jobs[$sel_idx]}
+            fi
+        fi
+        if ((paused)); then
+            frame=$(SLURM_PAUSED=1 SLURM_SELECTED="$sel_key" SLURM_WATCH=1 "$SELF")
+        else
+            frame=$(SLURM_SELECTED="$sel_key" SLURM_WATCH=1 "$SELF")
         fi
         mapfile -t cur <<<"$frame"
         ncur=${#cur[@]}
@@ -383,18 +439,64 @@ cmd_watch() {
             key=''
             IFS= read -rsn1 -t "$wait" key
             rc=$?
-            if ((rc == 0)); then
-                case $key in
-                    q | Q) return 0 ;;
-                    r | R) break ;;
-                    p | P)
-                        paused=$((1 - paused))
-                        break
-                        ;;
-                esac
-            else
-                break
+            ((rc == 0)) || break
+            if [[ $key == $'\e' ]]; then
+                IFS= read -rsn1 -t 0.05 b
+                if [[ $b == '[' ]]; then
+                    IFS= read -rsn1 -t 0.05 c
+                    case $c in
+                        A) key=k ;;
+                        B) key=j ;;
+                        *) continue ;;
+                    esac
+                else
+                    continue
+                fi
             fi
+            case $key in
+                q | Q) return 0 ;;
+                r | R) break ;;
+                p | P)
+                    paused=$((1 - paused))
+                    break
+                    ;;
+                j | J)
+                    if ((${#jobs[@]})); then
+                        sel_idx=$(((sel_idx + 1) % ${#jobs[@]}))
+                        sel_key=${jobs[$sel_idx]}
+                        break
+                    fi
+                    ;;
+                k | K)
+                    if ((${#jobs[@]})); then
+                        sel_idx=$(((sel_idx - 1 + ${#jobs[@]}) % ${#jobs[@]}))
+                        sel_key=${jobs[$sel_idx]}
+                        break
+                    fi
+                    ;;
+                l | L | i | I | y | Y)
+                    [[ -n $sel_key ]] || continue
+                    out=''
+                    case $key in
+                        l | L)
+                            f=$(log_path "$sel_key" 2>/dev/null || true)
+                            if [[ -n $f && -f $f ]]; then
+                                out=$(printf '%s%s%s\n' "$CD" "${f##*/}" "$C0"; tail -n 30 -- "$f")
+                            else
+                                out="no log found for $sel_key"
+                            fi
+                            ;;
+                        i | I) out=$(cmd_io "$sel_key" 2>&1) ;;
+                        y | Y) out=$(cmd_why "$sel_key" 2>&1) ;;
+                    esac
+                    printf '\033[H\033[2J%s\n' "$out"
+                    printf '\n%s press any key to return %s\n' "$CD" "$C0"
+                    IFS= read -rsn1 key
+                    printf '\033[H\033[2J'
+                    prev=()
+                    break
+                    ;;
+            esac
         done
     done
 }
@@ -868,6 +970,7 @@ EOF
 
 case ${1:-} in
 '' | status | dash) cmd_dashboard ;;
+__keys) cmd_keys ;;
 q | queue) cmd_queue ;;
 h | hist | history) shift; cmd_history "${1:-15}" ;;
 l | log | logs) shift; cmd_log "${1:-}" ;;

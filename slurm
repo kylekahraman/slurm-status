@@ -71,7 +71,9 @@ trim() {
 
 hbytes() {  # KiB -> human readable
     local k=${1:-0}
-    if ((k >= 1048576)); then
+    if ((k >= 1073741824)); then
+        printf '%d.%dT' $((k / 1073741824)) $(((k % 1073741824) * 10 / 1073741824))
+    elif ((k >= 1048576)); then
         printf '%d.%dG' $((k / 1048576)) $(((k % 1048576) * 10 / 1048576))
     elif ((k >= 1024)); then
         printf '%dM' $((k / 1024))
@@ -216,6 +218,7 @@ cmd_dashboard() {
     ((fail_n > 0)) && printf '  ·  %s%d failed%s' "$CR" "$fail_n" "$C0"
     ((cancel_n > 0)) && printf '  ·  %s%d cancelled%s' "$CY" "$cancel_n" "$C0"
     printf '\n'
+    fs_line
 
     if ((${#running[@]})); then
         printf '\n%sRUNNING%s\n' "$CD" "$C0"
@@ -271,7 +274,9 @@ cmd_dashboard() {
         ((fail_n > 3)) && printf '  %s... %d more: slurm h%s\n' "$CD" "$((fail_n - 3))" "$C0"
     fi
 
-    printf '\n%s slurm l  follow log   slurm w  watch   slurm h  history %s\n' "$CD" "$C0"
+    if [[ -z ${SLURM_WATCH:-} ]]; then
+        printf '\n%s slurm l  follow log   slurm w  watch   slurm h  history %s\n' "$CD" "$C0"
+    fi
 }
 
 cmd_queue() {
@@ -331,11 +336,11 @@ cmd_log() {
 cmd_watch() {
     local sec=${1:-5}
     if command -v watch >/dev/null 2>&1; then
-        exec watch -c -n "$sec" -t "$SELF"
+        exec env SLURM_WATCH=1 watch -c -n "$sec" -t "$SELF"
     fi
     while :; do
         clear
-        "$SELF"
+        SLURM_WATCH=1 "$SELF"
         sleep "$sec"
     done
 }
@@ -415,6 +420,93 @@ hbytes_b() {
     else
         printf '%dB' "$b"
     fi
+}
+
+fs_paths() {  # newline-separated paths whose filesystems are reported
+    local raw p
+    raw=$(config_value FS_PATHS || true)
+    if [[ -n $raw ]]; then
+        local IFS=:
+        for p in $raw; do
+            p=${p/#\~/$HOME}
+            [[ -e $p ]] && printf '%s\n' "$p"
+        done
+        return 0
+    fi
+    if [[ -r /proc/mounts ]]; then
+        awk '$3 == "gpfs" && $2 != "/" { print $2 }' /proc/mounts
+    fi
+    [[ -d ${HOME:-} ]] && printf '%s\n' "$HOME"
+}
+
+fs_probe() {  # run df with a short timeout so a stuck mount cannot freeze the dashboard
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 2 "$@"
+    else
+        "$@"
+    fi
+}
+
+io_sectors() {  # whole-device sector counters: "read written"
+    local list=$1
+    awk -v list="$list" 'BEGIN {
+            n = split(list, a, " ")
+            for (i = 1; i <= n; i++) keep[a[i]] = 1
+        }
+        keep[$3] { r += $6; w += $10 }
+        END { print r + 0, w + 0 }' /proc/diskstats
+}
+
+io_rate() {  # local disk throughput over 1 s, bytes/s formatted
+    local r0 w0 r1 w1 dr dw f
+    local -a devs=()
+    [[ -r /proc/diskstats ]] || return 1
+    for f in /sys/block/*; do
+        [[ -e $f ]] && devs+=("${f##*/}")
+    done
+    ((${#devs[@]})) || return 1
+    read -r r0 w0 < <(io_sectors "${devs[*]}")
+    sleep 1
+    read -r r1 w1 < <(io_sectors "${devs[*]}")
+    dr=$(((r1 - r0) * 512))
+    dw=$(((w1 - w0) * 512))
+    ((dr < 0)) && dr=0
+    ((dw < 0)) && dw=0
+    printf 'r %s/s w %s/s' "$(hbytes_b "$dr")" "$(hbytes_b "$dw")"
+}
+
+fs_line() {  # filesystem space and local disk throughput, one compact line
+    local p line fs blocks used avail cap mnt pct c label ino rate out='' sep=''
+    local -A seen=()
+    local -a paths=()
+    mapfile -t paths < <(fs_paths)
+    for p in "${paths[@]}"; do
+        line=$(fs_probe df -P -k "$p" 2>/dev/null | awk 'NR==2')
+        [[ -n $line ]] || continue
+        read -r fs blocks used avail cap mnt <<<"$line"
+        [[ -n ${mnt:-} ]] || continue
+        [[ -n ${seen[$mnt]:-} ]] && continue
+        seen[$mnt]=1
+        if [[ $fs == /dev/* || ${#fs} -gt 14 ]]; then label=$mnt; else label=$fs; fi
+        pct=${cap%\%}
+        c=$C0
+        if [[ $pct =~ ^[0-9]+$ ]]; then
+            if ((pct >= 90)); then c=$CR
+            elif ((pct >= 75)); then c=$CY
+            else c=$CG; fi
+        fi
+        label+=" ${c}${cap}${C0} ($(hbytes "$avail") free"
+        ino=$(fs_probe df -P -i "$p" 2>/dev/null | awk 'NR==2 {print $5}')
+        [[ -n $ino && $ino != - ]] && label+=", ino $ino"
+        label+=")"
+        out+="${sep}${label}"
+        sep=' · '
+    done
+    [[ -n $out ]] || return 0
+    if rate=$(io_rate); then
+        out+=" · io ${rate}"
+    fi
+    printf '%sFS%s  %s\n' "$CD" "$C0" "$out"
 }
 
 elapsed_sec() {

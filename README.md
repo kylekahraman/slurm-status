@@ -48,6 +48,22 @@ whose CPU time grew during the sample, which answers whether the array is
 working or mostly waiting. Slurm writes `sstat` counters roughly every 30 to 60
 seconds, so use at least 60 seconds before concluding that a task is idle.
 
+### Filesystem pressure
+
+The dashboard and `slurm w` show one `FS` line under the header. It reports free
+space and inode use for each GPFS mount and `$HOME`, plus local disk read/write
+throughput from `/proc/diskstats`. The measurement is read-only: it writes no
+test files. GPFS traffic is network traffic and does not appear in the local
+disk rate.
+
+`slurm w` is display-only, so it omits the shortcut footer.
+
+Set `FS_PATHS` in the config to choose other paths (colon-separated):
+
+```
+FS_PATHS=/mnt/hpc:/mnt/gitannex:/scratch
+```
+
 ## Install
 
 ```bash
@@ -104,6 +120,9 @@ Glob patterns are allowed. `slurm dirs` prints what is actually searched.
   shown job. For arrays the dashboard uses the first task; `slurm ps` shows all
   tasks.
 - `CORES IN USE` is derived from CPU time growth, not from a live CPU counter.
+- `FS` shows `df` usage and `df -i` inode use of GPFS mounts and `$HOME`, then
+  local disk throughput over 1 s. `io` is omitted when `/proc/diskstats` is
+  unavailable.
 - `ETA` comes from `[n/N]` markers in the log. Without markers, `slurm eta` uses
   the `chunk a-b` and `Image n done` lines of the gfb pipeline and fails
   otherwise.

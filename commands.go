@@ -122,7 +122,7 @@ func cmdFailed() {
 			logs = append(logs, j.last)
 		}
 	}
-	lines, _ := failedRows(s, listOpts{reasons: loadReasons(logs, rows)})
+	lines, _, _ := failedRows(s, listOpts{reasons: loadReasons(logs, rows)})
 	if len(lines) == 0 {
 		fmt.Println("no failed jobs in the last 24 hours")
 	}
@@ -727,9 +727,13 @@ slurm why <id>     why a job is pending, or how it ended
 slurm ps [id] [s]  CPU cores in use and memory per task (default: all, 10 s)
 slurm io <id>      live memory, disk I/O, log growth
 slurm eta <id>     progress and ETA from [n/N] in the log
+slurm free         free nodes, and the limits of every partition
 slurm dirs         which log directories are searched
 slurm k <id>       cancel a job
 slurm run ...      sbatch that remembers the command: slurm run --array=1-9 job.sh
+slurm run           without arguments: put a job together step by step
 slurm rerun <id>   run the failed tasks of such a job again
+slurm shell ...    shell on a compute node, with srun options: slurm shell --mem=16G
+slurm shell <id>   shell on the node of a running job
 `)
 }

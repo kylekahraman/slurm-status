@@ -7,6 +7,8 @@ import (
 	"strings"
 )
 
+const noLog = ", no log found"
+
 // logIndex reads each log directory once, however many jobs are looked up.
 type logIndex map[string][]string
 
@@ -110,11 +112,11 @@ func loadReasons(failed, history []acctEntry) map[string]string {
 	for _, e := range failed {
 		path := find(e)
 		if path == "" {
-			res[e.ID] = "exit " + e.ExitCode + ", no log found"
+			res[e.ID] = "exit " + e.ExitCode + noLog
 			continue
 		}
 		res[e.ID] = "exit " + e.ExitCode + ", empty log"
-		if lines, err := tailLines(path); err == nil {
+		if lines, err := tailLines(path, logTailBytes); err == nil {
 			if line := errorLine(lines); line != "" {
 				res[e.ID] = line
 			}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -77,9 +78,9 @@ func jobRows(s *snapshot, o listOpts) []row {
 		add("QUEUED", fmt.Sprintf("QUEUED (%d)", n), append([]row{{text: dim(head)}}, queued...))
 	}
 
-	failed, tasks := failedRows(s, o)
-	if n := len(failed); n > 0 {
-		if o.limit > 0 && n > o.limit {
+	failed, n, tasks := failedRows(s, o)
+	if n > 0 {
+		if o.limit > 0 && n > o.limit { // without reasons, every row is a job
 			failed = append(failed[:o.limit], row{text: dim(fmt.Sprintf("... %d more: slurm f", n-o.limit))})
 		}
 		title := fmt.Sprintf("FAILED, LAST 24 H (%d)", n)
@@ -217,18 +218,55 @@ func (j *endedJob) tasks() string {
 	return fmt.Sprintf("%d tasks", j.count)
 }
 
+var numberRe = regexp.MustCompile(`[0-9]+(\.[0-9]+)?`)
+
 // failedRows lists the failed jobs with one row per array, and counts the
-// failed tasks behind them.
-func failedRows(s *snapshot, o listOpts) (rows []row, tasks int) {
+// failed tasks behind them. Jobs that failed for the same reason stand
+// together under it; numbers in the message may differ.
+func failedRows(s *snapshot, o listOpts) (rows []row, jobs, tasks int) {
+	type cause struct {
+		reason string
+		jobs   []*endedJob
+		tasks  int
+	}
+	var causes []*cause
+	byText := map[string]*cause{}
 	for _, j := range endedJobs(s.acct, func(e acctEntry) bool { return isFailState(e.State) }) {
 		if !o.match(j.key, j.last.Name) {
 			continue
 		}
+		jobs++
 		tasks += j.count
-		rows = append(rows, row{key: "fail " + j.key, id: j.key, array: j.array, text: fmt.Sprintf("%-8s %-18s %-10s %-9s  %s",
-			j.key, trunc(j.last.Name, 18), j.tasks(), endTime(j.last.End), red(reason(j.last, o.reasons)))})
+		text := reason(j.last, o.reasons)
+		key := numberRe.ReplaceAllString(text, "N")
+		if known := o.reasons[j.last.ID]; needsLog(j.last) && (known == "" || strings.HasSuffix(known, noLog)) {
+			key = j.key // without a log the cause is open
+		}
+		c := byText[key]
+		if c == nil {
+			c = &cause{reason: text}
+			byText[key] = c
+			causes = append(causes, c)
+		}
+		c.jobs = append(c.jobs, j)
+		c.tasks += j.count
 	}
-	return rows, tasks
+	for _, c := range causes {
+		shared := len(c.jobs) > 1
+		if shared {
+			rows = append(rows, row{text: red(c.reason) + dim(fmt.Sprintf("  (%d jobs, %d tasks)", len(c.jobs), c.tasks))})
+		}
+		for _, j := range c.jobs {
+			text := fmt.Sprintf("%-8s %-18s %-10s %-9s", j.key, trunc(j.last.Name, 18), j.tasks(), endTime(j.last.End))
+			if shared {
+				text = "  " + strings.TrimRight(text, " ")
+			} else {
+				text += "  " + red(c.reason)
+			}
+			rows = append(rows, row{key: "fail " + j.key, id: j.key, array: j.array, text: text})
+		}
+	}
+	return rows, jobs, tasks
 }
 
 // doneRows lists the successful jobs with one row per array. Arrays that are

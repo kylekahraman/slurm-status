@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,9 +158,19 @@ func parseSbatch(args []string) (opts []sbatchOption, rest []string) {
 	return opts, nil
 }
 
+// startsOnce tells whether an option only made sense for the first submission:
+// the job has started before, so what it waited for is done.
+func startsOnce(o sbatchOption) bool {
+	return slices.Contains([]string{"dependency", "d", "parsable", "wait", "W"}, o.name)
+}
+
 func hasOption(opts []sbatchOption, names ...string) bool {
 	return slices.ContainsFunc(opts, func(o sbatchOption) bool { return slices.Contains(names, o.name) })
 }
+
+// sbatchNotes takes what sbatch says about a job it accepts. The live view
+// turns it off, because it would write across the screen.
+var sbatchNotes io.Writer = os.Stderr
 
 // submit runs sbatch and returns the job ID.
 func submit(dir string, args, env []string) (string, error) {
@@ -174,7 +185,7 @@ func submit(dir string, args, env []string) (string, error) {
 		}
 		return "", err
 	}
-	fmt.Fprint(os.Stderr, msg.String())
+	fmt.Fprint(sbatchNotes, msg.String())
 	id, _, _ := strings.Cut(strings.TrimSpace(firstNonEmptyLine(string(out))), ";")
 	if !allDigits(id) {
 		return "", fmt.Errorf("sbatch gave no job ID: %q", out)
@@ -186,9 +197,6 @@ func submit(dir string, args, env []string) (string, error) {
 func cmdRun(args []string) error {
 	opts, script := parseSbatch(args)
 	wrapped := hasOption(opts, "wrap")
-	if len(args) == 0 {
-		return errors.New("usage: slurm run [sbatch options] script [arguments]")
-	}
 	if hasOption(opts, "help", "usage", "version", "test-only", "h", "V") || len(script) == 0 && !wrapped {
 		// Nothing that could be repeated: a question to sbatch, or a script from standard input.
 		cmd := exec.Command("sbatch", args...)
@@ -199,19 +207,17 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	id, err := submit(dir, args, os.Environ())
-	if err != nil {
-		return err
+	id, saveErr := submitAndSave(dir, args, os.Environ())
+	if id == "" {
+		return saveErr
 	}
 	if hasOption(opts, "parsable") {
 		fmt.Println(id)
 	} else {
 		fmt.Println("Submitted batch job " + id)
 	}
-	s := &submission{ID: id, Time: time.Now(), Dir: dir, Args: args}
-	s.Env, s.Hidden = splitEnv(os.Environ())
-	if err := s.save(); err != nil {
-		fmt.Fprintf(os.Stderr, "slurm: the job runs, but its command could not be saved: %v\n", err)
+	if saveErr != nil {
+		fmt.Fprintln(os.Stderr, "slurm: "+saveErr.Error())
 	}
 	return nil
 }
@@ -276,10 +282,10 @@ func planRerun(id string) (*rerunPlan, error) {
 			if _, n, ok := strings.Cut(o.value, "%"); ok {
 				limit = "%" + n
 			}
-		case "dependency", "d", "parsable", "wait", "W":
-			// The job has started before, so what it waited for is done.
 		default:
-			p.args = append(p.args, o.words...)
+			if !startsOnce(o) {
+				p.args = append(p.args, o.words...)
+			}
 		}
 	}
 	if array {
@@ -297,13 +303,7 @@ func planRerun(id string) (*rerunPlan, error) {
 	return p, nil
 }
 
-func (p *rerunPlan) command() string {
-	words := []string{"sbatch"}
-	for _, a := range p.args {
-		words = append(words, shellQuote(a))
-	}
-	return strings.Join(words, " ")
-}
+func (p *rerunPlan) command() string { return commandLine(p.args) }
 
 func (p *rerunPlan) run() (string, error) {
 	id, err := submit(p.old.Dir, p.args, p.old.environ())

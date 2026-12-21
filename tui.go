@@ -4,11 +4,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"os/exec"
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -20,6 +19,8 @@ type screen int
 const (
 	screenJobs  screen = iota
 	screenTasks        // tasks of one array
+	screenPick         // scripts to submit
+	screenForm
 	screenLog
 	screenText // output of why or io
 )
@@ -29,21 +30,25 @@ type (
 	refreshMsg struct{ gen int }
 	logTickMsg struct{ seq int }
 	logMsg     struct {
-		seq   int
-		path  string
-		lines []string
-		err   error
+		seq     int
+		path    string
+		lines   []string
+		size    int64
+		written time.Time
+		same    bool // nothing new since the last look
+		err     error
 	}
 	textMsg struct {
 		seq  int
 		text string
 	}
+	leftMsg    struct{ err error } // back from another program
 	reasonsMsg struct{ found, subjects map[string]string }
 	planMsg    struct {
 		plan *rerunPlan
 		err  error
 	}
-	rerunMsg struct {
+	submittedMsg struct {
 		id  string
 		err error
 	}
@@ -52,6 +57,12 @@ type (
 		err error
 	}
 )
+
+// question waits for a y before it runs something.
+type question struct {
+	text string
+	yes  tea.Cmd
+}
 
 type tui struct {
 	every         time.Duration
@@ -65,15 +76,24 @@ type tui struct {
 	screen screen
 	back   screen // where log and text screens return to
 	array  string // array shown on the task screen
-	sel    [2]row
-	pos    [2]int // last row of the selection, used when the job is gone
-	top    [2]int // first visible row
+	sel    [3]row
+	pos    [3]int // last row of the selection, used when the job is gone
+	top    [3]int // first visible row
 
 	seq     int // drops answers for a screen that was left
 	title   string
 	logPath string
 	lines   []string
 	scroll  int // lines above the end
+
+	log     logView
+	reload  func() tea.Msg // runs the text screen again
+	cluster *cluster
+
+	templates []template
+	form      *form
+	build     bool // start with the builder
+	mouseOff  bool
 
 	folded     map[string]bool
 	filter     string
@@ -84,17 +104,22 @@ type tui struct {
 	readingLog bool
 	triedAt    time.Time // snapshot whose running tasks were searched
 
-	confirm string     // job to cancel after y
-	plan    *rerunPlan // job to rerun after y
+	confirm string // job to cancel after y
+	ask     *question
 	notice  string
 }
 
 func cmdWatch(sec int) error {
+	return openTUI(time.Duration(sec)*time.Second, false)
+}
+
+func openTUI(every time.Duration, build bool) error {
 	initColors(true)
 	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
-		return fmt.Errorf("slurm w needs a terminal; use plain slurm in scripts")
+		return fmt.Errorf("this view needs a terminal; use plain slurm in scripts")
 	}
-	_, err := tea.NewProgram(&tui{every: time.Duration(sec) * time.Second, width: 100, height: 24, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}).Run()
+	sbatchNotes = io.Discard
+	_, err := tea.NewProgram(&tui{every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}).Run()
 	return err
 }
 
@@ -110,11 +135,19 @@ func (m *tui) refresh(force bool) tea.Cmd {
 	return func() tea.Msg { return snapMsg{takeSnapshot(prev, focus, force, true)} }
 }
 
-func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m *tui) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		if m.screen == screenLog && len(m.log.raw) > 0 {
+			m.layout()
+		}
 	case snapMsg:
+		if m.build && m.snap == nil {
+			m.build = false
+			m.snap = msg.s
+			defer func() { cmd = tea.Batch(cmd, m.openBuilder()) }()
+		}
 		ended := endedNotice(m.snap, msg.s)
 		m.snap, m.loading = msg.s, false
 		m.gen++
@@ -143,38 +176,50 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.refresh(false)
 		}
 	case logMsg:
-		if msg.seq != m.seq {
-			break
-		}
+		return m, m.showLog(msg)
+	case leftMsg:
+		m.notice = ""
 		if msg.err != nil {
-			m.lines = []string{msg.err.Error()}
-			if m.logPath == "" {
-				break
-			}
-			msg.path, msg.lines = m.logPath, m.lines // try again in a second
+			m.notice = red(msg.err.Error())
 		}
-		if m.scroll > 0 && len(msg.lines) > len(m.lines) {
-			m.scroll += len(msg.lines) - len(m.lines) // keep the text in place while the log grows
-		}
-		m.logPath, m.lines = msg.path, msg.lines
-		m.title = filepath.Base(msg.path)
-		seq := m.seq
-		return m, tea.Tick(time.Second, func(time.Time) tea.Msg { return logTickMsg{seq} })
+		return m, m.refresh(true)
+	case clusterMsg:
+		m.cluster = msg.c
 	case logTickMsg:
 		if msg.seq == m.seq {
-			return m, readLog(m.seq, m.logPath)
+			return m, readLog(m.seq, m.logPath, m.log.size, m.log.written)
 		}
 	case textMsg:
 		if msg.seq == m.seq {
+			top := max(0, len(m.lines)-m.scroll-m.bodyHeight())
 			m.lines = strings.Split(strings.TrimRight(msg.text, "\n"), "\n")
+			m.scroll = max(0, len(m.lines)-m.bodyHeight()-top)
 		}
 	case planMsg:
-		m.plan = msg.plan
+		m.notice = ""
 		if msg.err != nil {
 			m.notice = yellow(msg.err.Error())
+			break
 		}
-	case rerunMsg:
+		m.ask = &question{"rerun " + msg.plan.what + "?", func() tea.Msg {
+			id, err := msg.plan.run()
+			return submittedMsg{id, err}
+		}}
+	case templatesMsg:
+		m.templates = msg.list
+	case tea.MouseClickMsg:
+		return m, m.click(msg.Mouse())
+	case tea.MouseWheelMsg:
+		return m, m.wheel(msg.Mouse())
+	case tea.PasteMsg:
+		if m.screen == screenForm && m.ask == nil {
+			m.form.fields[m.form.at].value += strings.Join(strings.Fields(msg.Content), " ")
+		}
+	case submittedMsg:
 		m.notice = green("submitted " + msg.id)
+		if msg.id != "" && m.screen == screenForm {
+			m.screen, m.filter = screenJobs, ""
+		}
 		if msg.err != nil {
 			m.notice = red(msg.err.Error())
 		}
@@ -195,17 +240,14 @@ func (m *tui) key(k string) tea.Cmd {
 	if k == "ctrl+c" {
 		return tea.Quit
 	}
-	if p := m.plan; p != nil {
-		m.plan = nil
+	if q := m.ask; q != nil {
+		m.ask = nil
 		if k != "y" && k != "Y" {
 			m.notice = "nothing submitted"
 			return nil
 		}
 		m.notice = "submitting..."
-		return func() tea.Msg {
-			id, err := p.run()
-			return rerunMsg{id, err}
-		}
+		return q.yes
 	}
 	if m.confirm != "" {
 		id := m.confirm
@@ -225,10 +267,29 @@ func (m *tui) key(k string) tea.Cmd {
 	}
 	m.notice = ""
 	if m.typing {
-		m.keyFilter(k)
+		if m.screen == screenLog {
+			m.keyFind(k)
+		} else {
+			m.keyFilter(k)
+		}
 		return nil
 	}
+	if m.screen == screenForm {
+		return m.keyForm(k)
+	}
 	switch k {
+	case "?":
+		if m.isList() {
+			return m.openText("", "keys", func(string) (string, error) { return keyHelp, nil })
+		}
+		return nil
+	case "m":
+		m.mouseOff = !m.mouseOff
+		m.notice = "mouse on"
+		if m.mouseOff {
+			m.notice = "mouse off: select text with it as usual, m turns it on again"
+		}
+		return nil
 	case "p":
 		m.paused = !m.paused
 		if !m.paused {
@@ -236,6 +297,9 @@ func (m *tui) key(k string) tea.Cmd {
 		}
 		return nil
 	case "r":
+		if m.screen == screenText {
+			return m.reload
+		}
 		return m.refresh(true)
 	}
 	if m.screen == screenLog || m.screen == screenText {
@@ -245,6 +309,11 @@ func (m *tui) key(k string) tea.Cmd {
 }
 
 func (m *tui) keyText(k string) tea.Cmd {
+	if m.screen == screenLog {
+		if cmd, done := m.keyLog(k); done {
+			return cmd
+		}
+	}
 	page := max(1, m.bodyHeight()-1)
 	switch k {
 	case "q", "esc", "left", "h", "backspace":
@@ -287,8 +356,8 @@ func (m *tui) keyList(k string) tea.Cmd {
 	}
 	switch k {
 	case "q", "esc", "left", "h", "backspace":
-		if list == screenTasks {
-			m.screen, m.array = screenJobs, ""
+		if list == screenTasks || list == screenPick {
+			m.screen, m.array, m.filter = screenJobs, "", ""
 			return nil
 		}
 		if k == "q" {
@@ -297,7 +366,17 @@ func (m *tui) keyList(k string) tea.Cmd {
 		m.filter = ""
 		return nil
 	case "/":
-		m.typing = list == screenJobs
+		m.typing = list != screenTasks
+		return nil
+	case "f":
+		if list != screenPick {
+			return m.openText("", "nodes and partitions", freeOutput)
+		}
+		return nil
+	case "S":
+		if list == screenJobs {
+			m.ask = &question{"open a shell on a compute node of the default partition?", m.openShell()}
+		}
 		return nil
 	case "tab", "shift+tab":
 		if next := nextSection(rows, at, k == "tab"); next >= 0 {
@@ -324,10 +403,25 @@ func (m *tui) keyList(k string) tea.Cmd {
 		return nil
 	}
 	if at < 0 {
+		if k == "n" && list == screenJobs {
+			return m.openBuilder()
+		}
 		return nil
 	}
 	if list == screenJobs && (k == "space" || k == "enter" && rows[at].id == "") {
 		m.fold(rows, at)
+		return nil
+	}
+	if k == "n" && list == screenJobs {
+		return m.openBuilder()
+	}
+	if list == screenPick {
+		if k == "enter" || k == "right" {
+			var i int
+			fmt.Sscan(rows[at].id, &i)
+			m.form = newForm(m.templates[i])
+			m.screen = screenForm
+		}
 		return nil
 	}
 	if list == screenTasks && k == "s" {
@@ -376,16 +470,8 @@ func (m *tui) keyFilter(k string) {
 		m.typing = false
 	case "esc":
 		m.typing, m.filter = false, ""
-	case "backspace":
-		if r := []rune(m.filter); len(r) > 0 {
-			m.filter = string(r[:len(r)-1])
-		}
-	case "space":
-		m.filter += " "
 	default:
-		if utf8.RuneCountInString(k) == 1 {
-			m.filter += k
-		}
+		m.filter = editText(m.filter, k)
 	}
 }
 
@@ -509,6 +595,7 @@ func (m *tui) open(s screen, title string) int {
 	m.back, m.screen = m.screen, s
 	m.seq++
 	m.title, m.lines, m.scroll, m.logPath = title, []string{dim("loading...")}, 0, ""
+	m.log = logView{hit: -1, find: m.log.find, wrap: m.log.wrap}
 	return m.seq
 }
 
@@ -519,19 +606,33 @@ func (m *tui) openLog(id string) tea.Cmd {
 		if err != nil {
 			return logMsg{seq: seq, err: err}
 		}
-		return readLog(seq, path)()
+		return readLog(seq, path, -1, time.Time{})()
 	}
 }
 
 func (m *tui) openText(id, name string, f func(string) (string, error)) tea.Cmd {
-	seq := m.open(screenText, name+" "+id)
-	return func() tea.Msg {
+	seq := m.open(screenText, strings.TrimSpace(name+" "+id))
+	m.reload = func() tea.Msg {
 		out, err := f(id)
 		if err != nil {
 			out = red(err.Error())
 		}
 		return textMsg{seq, out}
 	}
+	return m.reload
+}
+
+// openShell leaves the screen to an interactive session until it ends.
+func (m *tui) openShell() tea.Cmd {
+	args := shellArgs(nil)
+	c := exec.Command(args[0], args[1:]...)
+	c.Env = cleanEnv()
+	return tea.ExecProcess(c, func(err error) tea.Msg {
+		if _, exited := err.(*exec.ExitError); exited {
+			err = nil // the status of the last command in that shell
+		}
+		return leftMsg{err}
+	})
 }
 
 // queued tells whether a job or a single task can still be cancelled.
@@ -556,8 +657,13 @@ func (m *tui) queued(id string) bool {
 	return false
 }
 
+// isList tells whether the screen is a list with a selection.
+func (m *tui) isList() bool { return m.screen <= screenPick }
+
 func (m *tui) rows() []row {
 	switch {
+	case m.screen == screenPick:
+		return m.pickRows()
 	case m.snap == nil:
 		return []row{{text: dim("asking Slurm...")}}
 	case m.screen == screenTasks:
@@ -576,7 +682,7 @@ func (m *tui) rows() []row {
 // locate returns the row of the selection. A job that is gone hands the
 // selection to the row that took its place.
 func (m *tui) locate(rows []row) int {
-	if m.screen > screenTasks {
+	if !m.isList() {
 		return -1
 	}
 	sel := m.sel[m.screen]
@@ -628,7 +734,13 @@ func (m *tui) header() []string {
 		if sum := taskSummary(m.snap, m.array, m.subjects); sum != "" {
 			lines = append(lines, sum)
 		}
-	case screenLog, screenText:
+	case screenPick:
+		lines = append(lines[:1], yellow("new job: choose a script"))
+	case screenForm:
+		lines = append(lines[:1], yellow("new job: "+m.form.from.script))
+	case screenLog:
+		lines = append(lines[:1], m.logTitle())
+	case screenText:
 		lines = append(lines[:1], yellow(m.title))
 	}
 	return append(lines, "")
@@ -646,30 +758,49 @@ func (m *tui) footer() string {
 			}
 		}
 		return red("cancel "+what+"?") + "  y yes  any other key no"
-	case m.plan != nil:
-		return green("rerun "+m.plan.what+"?") + "  y yes  any other key no"
+	case m.ask != nil:
+		return green(m.ask.text) + "  y yes  any other key no"
+	case m.typing && m.screen == screenLog:
+		return "search: " + m.log.find + "_" + dim("   enter go  esc clear")
 	case m.typing:
 		return "filter: " + m.filter + "_" + dim("   enter keep  esc clear")
 	case m.notice != "":
 		return m.notice
-	case m.screen == screenJobs && m.filter != "":
+	case m.screen == screenForm:
+		return dim("enter next field  ctrl+s submit  ctrl+u clear field  esc back")
+	case (m.screen == screenJobs || m.screen == screenPick) && m.filter != "":
 		return yellow("filter: "+m.filter) + dim("   esc clear  / change")
 	case m.screen == screenLog:
-		return dim("esc back  up/down scroll  g top  G follow")
+		return dim("esc back  G follow  / search, n older, N newer  e error  [ ] other job  w wrap  c copy path  o less")
 	case m.screen == screenText:
-		return dim("esc back  up/down scroll")
+		return dim("esc back  up/down scroll  r again")
+	case m.screen == screenPick:
+		return dim("enter choose  / filter  esc back")
 	case m.screen == screenTasks:
 		return dim("esc back  enter log  s slowest first  y why  i io  x cancel  R rerun  r refresh  p pause")
 	}
-	return dim("enter open  l log  y why  i io  x cancel  R rerun failed  tab section  space fold  / filter  p pause  q quit")
+	return dim("enter open  l log  y why  x cancel  R rerun  n new job  f free nodes  S shell  / filter  ? all keys  q quit")
 }
 
 func (m *tui) bodyHeight() int { return max(1, m.height-len(m.header())-2) }
 
+// wrapped breaks long lines, so that a whole command can be read.
+func (m *tui) wrapped(lines []string, height int) []string {
+	var out []string
+	for i, line := range lines {
+		if i < len(m.form.fields) {
+			out = append(out, line) // one line each, so that clicks find their field
+			continue
+		}
+		out = append(out, strings.Split(ansi.Hardwrap(line, max(10, m.width), true), "\n")...)
+	}
+	return out[:min(len(out), height)]
+}
+
 func (m *tui) View() tea.View {
 	header, height := m.header(), m.bodyHeight()
 	lines := append([]string{}, header...)
-	if m.screen <= screenTasks {
+	if m.isList() {
 		rows := m.rows()
 		at := m.locate(rows)
 		top := &m.top[m.screen]
@@ -694,6 +825,8 @@ func (m *tui) View() tea.View {
 			}
 			lines = append(lines, mark+rows[i].text)
 		}
+	} else if m.screen == screenForm {
+		lines = append(lines, m.wrapped(m.formLines(), height)...)
 	} else {
 		end := len(m.lines) - m.scroll
 		lines = append(lines, m.lines[max(0, end-height):max(0, end)]...)
@@ -707,20 +840,41 @@ func (m *tui) View() tea.View {
 	}
 	v := tea.NewView(strings.Join(lines, "\n"))
 	v.AltScreen = true
+	if !m.mouseOff {
+		v.MouseMode = tea.MouseModeCellMotion
+	}
 	return v
 }
 
 const logTailBytes = 256 << 10
 
-func readLog(seq int, path string) tea.Cmd {
-	return func() tea.Msg {
-		lines, err := tailLines(path)
-		return logMsg{seq, path, lines, err}
-	}
-}
+const keyHelp = `JOBS
+  up/down j k      move                      tab        next section
+  g G              first, last               space      fold a section
+  /                show only some jobs       p r        pause, refresh now
+  enter            tasks of an array, or the log
+  l                log                       y          why it waits or failed
+  i                memory and disk use now   x          cancel
+  R                run failed tasks again    n          new job
+  f                free nodes and limits     S          shell on a compute node
 
-// tailLines returns the last lines of a log, at most logTailBytes of it.
-func tailLines(path string) ([]string, error) {
+TASKS OF AN ARRAY
+  s                slowest first             enter      log of the task
+
+LOG
+  up/down          scroll                    G          follow the end
+  /                search                    n N        older, newer match
+  e                error before this one     [ ]        log of the job above, below
+  w                wrap long lines           c          copy the path
+  o                open in less
+
+MOUSE
+  click            select, again to open     right      back
+  wheel            scroll                    m          mouse off, to select text
+`
+
+// tailLines returns the last lines of a log, at most limit bytes of it.
+func tailLines(path string, limit int64) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -730,8 +884,8 @@ func tailLines(path string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	start := max(0, info.Size()-logTailBytes)
-	data, err := io.ReadAll(io.NewSectionReader(f, start, logTailBytes))
+	start := max(0, info.Size()-limit)
+	data, err := io.ReadAll(io.NewSectionReader(f, start, limit))
 	if err != nil {
 		return nil, err
 	}

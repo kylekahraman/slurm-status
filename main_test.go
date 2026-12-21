@@ -348,6 +348,251 @@ func TestCompactRange(t *testing.T) {
 	}
 }
 
+func TestSplitWords(t *testing.T) {
+	got, err := splitWords(`--a "b c" 'd "e' f\ g ""`)
+	if err != nil || strings.Join(got, "|") != `--a|b c|d "e|f g|` {
+		t.Errorf("got %q, %v", got, err)
+	}
+	if _, err := splitWords(`"open`); err == nil {
+		t.Error("an open quote must be an error")
+	}
+}
+
+func TestSameErrorStandsTogether(t *testing.T) {
+	e := func(id, end string) acctEntry { return acctEntry{ID: id, State: "FAILED", End: end, Name: "j" + id} }
+	s := &snapshot{acct: []acctEntry{e("1", "1"), e("2", "2"), e("3", "3"), e("4", "4"), e("5", "5")}}
+	known := map[string]string{"4": "exit 1:0" + noLog, "5": "exit 1:0" + noLog, "1": "RuntimeError: 99.47 too big", "3": "RuntimeError: 98.1 too big", "2": "other"}
+	rows, jobs, _ := failedRows(s, listOpts{reasons: known})
+	var got []string
+	for _, r := range rows {
+		got = append(got, r.id)
+	}
+	if jobs != 5 || strings.Join(got, ",") != "5,4,,3,1,2" || !strings.Contains(rows[2].text, "2 jobs") {
+		t.Errorf("%d jobs, rows %q", jobs, got)
+	}
+}
+
+func TestBuilder(t *testing.T) {
+	work := t.TempDir()
+	log := filepath.Join(work, "sbatch")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	fakeSlurm(t)
+	fakeClient(t, "sbatch", `for a in "$@"; do echo "[$a]"; done > `+log+`; echo 800`)
+	os.MkdirAll(filepath.Join(work, "cluster", "slurm"), 0o755)
+	os.WriteFile(filepath.Join(work, "cluster", "slurm", "job.sh"), []byte("#!/bin/bash\n#SBATCH --mem=12G --time 01:00:00\n"), 0o644)
+	os.WriteFile(filepath.Join(work, "helper.sh"), []byte("#!/bin/bash\necho\n"), 0o644)
+	t.Chdir(work)
+
+	m := &tui{every: time.Hour, width: 100, height: 24, build: true, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
+	var run func(tea.Cmd)
+	run = func(cmd tea.Cmd) {
+		if cmd == nil {
+			return
+		}
+		msg := cmd()
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			for _, c := range batch {
+				run(c)
+			}
+			return
+		}
+		if _, late := msg.(refreshMsg); late {
+			return
+		}
+		_, next := m.Update(msg)
+		if _, first := msg.(snapMsg); first && m.templates == nil && m.screen == screenPick {
+			// The rest of this batch is the refresh timer, so only look for scripts.
+			run(m.openBuilder())
+			return
+		}
+		if _, snap := msg.(snapMsg); !snap {
+			run(next)
+		}
+	}
+	run(m.Init())
+	view := m.View().Content
+	if m.screen != screenPick || !strings.Contains(view, "> cluster/slurm/job.sh") || strings.Contains(view, "helper.sh") {
+		t.Fatalf("script list:\n%s", view)
+	}
+	run(m.key("enter"))
+	if view := m.View().Content; !strings.Contains(view, "script: 12G") {
+		t.Fatalf("form must show the values of the script:\n%s", view)
+	}
+	for _, k := range []string{"1", "-", "3", "enter", "8", "G"} {
+		run(m.key(k))
+	}
+	run(m.click(tea.Mouse{Button: tea.MouseLeft, Y: len(m.header()) + 6}))
+	for _, k := range []string{"'", "a", "space", "b", "'", "enter"} {
+		run(m.key(k))
+	}
+	if _, err := os.Stat(log); err == nil {
+		t.Fatal("submitted without a yes")
+	}
+	run(m.key("y"))
+	data, _ := os.ReadFile(log)
+	if got := strings.ReplaceAll(string(data), "\n", ""); got != "[--parsable][--array=1-3][--mem=8G][cluster/slurm/job.sh][a b]" {
+		t.Errorf("submitted %s", got)
+	}
+	old, err := loadSubmission("800")
+	if err != nil || m.screen != screenJobs {
+		t.Fatalf("saved: %v, screen %d", err, m.screen)
+	}
+	f := newForm(template{dir: work, script: "cluster/slurm/job.sh", old: old})
+	if args, err := f.args(); err != nil || commandLine(args) != "sbatch --array=1-3 --mem=8G cluster/slurm/job.sh 'a b'" {
+		t.Errorf("template from before: %q, %v", args, err)
+	}
+}
+
+func TestMouse(t *testing.T) {
+	fakeSlurm(t)
+	m := &tui{every: time.Hour, width: 120, height: 30, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
+	m.snap = takeSnapshot(nil, "", false, true)
+	at := func(text string) tea.Mouse {
+		for y, line := range strings.Split(m.View().Content, "\n") {
+			if strings.Contains(line, text) {
+				return tea.Mouse{Button: tea.MouseLeft, Y: y}
+			}
+		}
+		t.Fatalf("%q is not on screen:\n%s", text, m.View().Content)
+		return tea.Mouse{}
+	}
+	m.click(at("300 "))
+	if !strings.Contains(m.View().Content, "> 300 ") || m.screen != screenJobs {
+		t.Errorf("the first click must only select:\n%s", m.View().Content)
+	}
+	m.click(at("100 "))
+	m.click(at("100 "))
+	if m.screen != screenTasks || m.array != "100" {
+		t.Errorf("a second click must open the array")
+	}
+	m.click(tea.Mouse{Button: tea.MouseRight})
+	m.click(at("QUEUED"))
+	if m.screen != screenJobs || !m.folded["QUEUED"] {
+		t.Error("right click must go back, a click on a title must fold")
+	}
+	m.confirm = "100"
+	m.click(at("100 "))
+	if m.confirm != "100" || m.screen != screenJobs {
+		t.Error("a click must not answer a question")
+	}
+}
+
+func testCluster() *cluster {
+	c := parseCluster(
+		"n1 small* mixed 8/56/0/64 256000 16000\nn1 long mixed 8/56/0/64 256000 16000\nn2 small* drained 0/0/64/64 256000 0\nx1 other idle 0/32/0/32 128000 0\n",
+		"PartitionName=small Default=YES QoS=q1 MaxTime=06:00:00 Nodes=n[1-2] PriorityJobFactor=256 State=UP MaxMemPerCPU=8000\nPartitionName=long Default=NO QoS=q2 MaxTime=4-00:00:00 Nodes=n1 PriorityJobFactor=1 State=UP MaxMemPerNode=UNLIMITED\nPartitionName=other Default=NO QoS=q1 MaxTime=UNLIMITED Nodes=x1 State=DOWN\n",
+		"q1||||\nq2|cpu=24,mem=187.50G|2|5|\n",
+		"PENDING|small,long|bob|\nRUNNING|small|me|n1\nRUNNING|small|bob|n1\n", "me")
+	c.maxIndex = 1025
+	return c
+}
+
+func TestCluster(t *testing.T) {
+	c := testCluster()
+	if len(c.nodes) != 3 || c.parts[0].freeCPUs() != 56 || c.nodes[1].memFree != 0 || c.nodes[0].memFree != 240000*1024 {
+		t.Errorf("a drained node must not count as free: %+v", c.nodes[0])
+	}
+	if c.parts[0].waiting != 1 || c.parts[1].waiting != 1 || c.nodes[0].mine != 1 {
+		t.Error("waiting or own jobs are miscounted")
+	}
+	if got := c.parts[1].perPerson(); got != "24 CPUs, 187.5G memory, 2 jobs running, 5 jobs waiting or running" {
+		t.Errorf("limits %q", got)
+	}
+	for in, want := range map[string]int64{"90": 5400, "10:30": 630, "06:00:00": 21600, "1-12": 129600, "4-00:00:00": 345600, "UNLIMITED": 0} {
+		if got, ok := limitSec(in); !ok || got != want {
+			t.Errorf("limitSec(%s) = %d, want %d", in, got, want)
+		}
+	}
+	if _, ok := limitSec("2h"); ok {
+		t.Error("2h is not a Slurm time")
+	}
+}
+
+func TestChecks(t *testing.T) {
+	c := testCluster()
+	check := func(values map[string]string) string {
+		f := newForm(template{script: "none.sh"})
+		for i := range f.fields {
+			f.fields[i].value = values[f.fields[i].long]
+		}
+		return strings.Join(f.checks(c)[1:], "\n")
+	}
+	if got := check(map[string]string{"time": "06:00:00", "mem": "8000", "array": "1-1024%8"}); got != "" {
+		t.Errorf("a job within the limits: %s", got)
+	}
+	for want, values := range map[string]map[string]string{
+		"would not start":      {"time": "7:00:00"},
+		"ask for 2 CPUs":       {"mem": "12G"},
+		"no node":              {"cpus-per-task": "100"},
+		"over the highest one": {"array": "0-1025"},
+		"7 tasks are more":     {"partition": "long", "array": "1-7"},
+		"cannot read":          {"time": "2h"},
+		"closed":               {"partition": "other"},
+	} {
+		if got := check(values); !strings.Contains(got, want) {
+			t.Errorf("%v: got %q, want %q", values, got, want)
+		}
+	}
+	f := newForm(template{script: "none.sh"})
+	f.fields[4].value = "nope"
+	if got := f.checks(c); len(got) != 1 || !strings.Contains(got[0], "no partition") {
+		t.Errorf("unknown partition: %q", got)
+	}
+	f.fields[4].value = ""
+	if a, b := f.nextPartition(c, 1), f.nextPartition(c, -1); a != "long" || b != "other" {
+		t.Errorf("next %s, previous %s", a, b)
+	}
+}
+
+func TestLogView(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.out")
+	text := "ValueError: early\n" + strings.Repeat("fine\n", 50) + "Needle one\n" + strings.Repeat("fine\n", 50) + "needle two " + strings.Repeat("x", 200) + "\n" + strings.Repeat("fine\n", 50)
+	os.WriteFile(path, []byte(text), 0o644)
+	m := &tui{width: 80, height: 20, screen: screenLog}
+	load := func() { m.showLog(readLog(m.seq, path, m.log.size, m.log.written)().(logMsg)) }
+	m.log.hit = -1
+	load()
+	for _, k := range []string{"w", "/", "N", "e", "e", "d", "l", "e", "enter"} {
+		m.key(k)
+	}
+	if view := m.View().Content; !strings.Contains(view, "needle two") || strings.Contains(view, "Needle one") {
+		t.Fatalf("the search must begin at the end:\n%s", view)
+	}
+	m.key("n")
+	if view := m.View().Content; !strings.Contains(view, "Needle one") {
+		t.Fatalf("n must go to the older match:\n%s", view)
+	}
+	// The text stays in place while the job writes on.
+	before := m.lines[len(m.lines)-m.scroll-1]
+	os.WriteFile(path, []byte(text+"more\nmore\n"), 0o644)
+	load()
+	if after := m.lines[len(m.lines)-m.scroll-1]; after != before || !strings.Contains(m.View().Content, "Needle one") {
+		t.Error("the view moved while the log grew")
+	}
+	m.key("e")
+	if view := m.View().Content; !strings.Contains(view, "ValueError: early") {
+		t.Errorf("e must find the error:\n%s", view)
+	}
+	m.key("G")
+	if view := m.View().Content; !strings.Contains(view, "more") || m.scroll != 0 {
+		t.Error("G must follow the end")
+	}
+}
+
+func TestShellArgs(t *testing.T) {
+	t.Setenv("SHELL", "/bin/bash")
+	fakeClient(t, "squeue", "echo 777")
+	for want, args := range map[string][]string{
+		"srun --pty --job-name=shell /bin/bash -l":           nil,
+		"srun --pty --job-name=shell --mem=16G /bin/bash -l": {"--mem=16G"},
+		"srun --pty --jobid=777 --overlap /bin/bash -l":      {"100_3"},
+	} {
+		if got := strings.Join(shellArgs(args), " "); got != want {
+			t.Errorf("%v: got %q", args, got)
+		}
+	}
+}
+
 func TestPlainLine(t *testing.T) {
 	for in, want := range map[string]string{
 		"10%\r50%\r":                "50%",

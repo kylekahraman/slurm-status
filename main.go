@@ -480,8 +480,12 @@ func must(err error) {
 
 func main() {
 	// Before anything changes the environment, which the job inherits.
-	if len(os.Args) > 1 && os.Args[1] == "run" {
+	if len(os.Args) > 1 && os.Args[1] == "run" && (len(os.Args) > 2 || !term.IsTerminal(int(os.Stdin.Fd()))) {
 		must(cmdRun(os.Args[2:]))
+		return
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "shell" || os.Args[1] == "sh") {
+		must(cmdShell(os.Args[2:]))
 		return
 	}
 	os.Setenv("SLURM_BITSTR_LEN", "0") // do not shorten array ranges with "..."
@@ -510,6 +514,8 @@ func main() {
 		cmdFailed()
 	case "l", "log", "logs":
 		must(cmdLog(argOr(args, 1, "")))
+	case "run", "new":
+		must(openTUI(5*time.Second, true))
 	case "rerun":
 		must(cmdRerun(args[1:]))
 	case "c", "done", "completed":
@@ -543,6 +549,10 @@ func main() {
 		must(cmdPs(want, interval))
 	case "io":
 		out, err := ioOutput(argOr(args, 1, ""))
+		must(err)
+		fmt.Print(out)
+	case "free", "n", "nodes", "partitions", "limits":
+		out, err := freeOutput("")
 		must(err)
 		fmt.Print(out)
 	case "eta":

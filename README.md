@@ -30,10 +30,14 @@ REQ  10 tasks · 10 cpus · 120.0G RAM reserved
 | `slurm ps [id] [sec]` | CPUs in use per job, or per task for one job |
 | `slurm io <id>` | memory, disk I/O, log growth |
 | `slurm eta <id>` | progress and ETA from `[n/N]` in the log |
+| `slurm free` | free nodes, and the limits of every partition |
 | `slurm dirs` | which log directories are searched |
 | `slurm k <id>` | cancel a job |
 | `slurm run ...` | `sbatch` that remembers the command |
+| `slurm run` | put a job together step by step |
 | `slurm rerun <id>` | run the failed tasks of such a job again |
+| `slurm shell ...` | shell on a compute node; takes `srun` options such as `--mem=16G` |
+| `slurm shell <id>` | shell on the node of a running job |
 
 ### `slurm ps`
 
@@ -74,13 +78,35 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 | `l` | follow the log; `up` scrolls back, `G` follows again |
 | `y`, `i` | `slurm why` or `slurm io` for the selected job |
 | `x` | cancel the job, array or task, after a `y` |
+| `n` | put a new job together |
+| `f` | free nodes and partition limits |
+| `S` | shell on a compute node, in the default partition |
+| `?` | all keys |
 | `R` | run the failed tasks again, after a `y`; needs `slurm run` |
 | `r`, `p` | refresh now, pause |
+| `m` | turn the mouse off to select text, or on again |
 | `esc`, `q` | back, quit |
+
+The mouse works too: click a job to select it and once more to open it, click a
+section title to fold it, scroll with the wheel, and go back with a right click.
+Most terminals still select text while `shift` or `option` is held.
+
+The log view follows the end of the log, and its title says when the job last
+wrote to it. Errors are red.
+
+| Key | Action |
+| --- | --- |
+| `/`, then `n`, `N` | search, then go to the older or newer match |
+| `e` | go to the error before this line |
+| `[`, `]` | log of the job or task above or below in the list |
+| `w` | wrap long lines |
+| `o` | open the whole file in `less` |
+| `c` | copy the path, if the terminal allows it |
 
 Below the queue it lists the failed and the successful jobs of the last 24
 hours, newest first, with one line per array. A failure shows the error from its
-log: the last exception, else the last line that sounds like one. For an array
+log: the last exception, else the last line that sounds like one. Jobs with the
+same error stand together under it. For an array
 this is the error of the task that failed last. When a job leaves the queue, the
 bottom line says so and the terminal bell rings.
 
@@ -105,6 +131,14 @@ slurm rerun 198437        # only the tasks that failed
 slurm rerun 198437_11     # only this task
 ```
 
+Without arguments, `slurm run` opens a form, as does `n` in the live view.
+Choose a script of the project or an earlier submission, then change array,
+memory, time or arguments. Empty fields keep the value of the script. The form
+shows the exact command, and submits only after a `y`. An earlier submission
+keeps its environment. Below the command it compares the job with the rules of
+the partition: time, memory, node size, array index and the limits per person.
+Slurm may accept a job that breaks them and never start it. Arguments may be quoted, but variables are not expanded.
+
 Slurm 20.11 keeps neither the command nor the environment of a job, so
 `slurm run` saves both, with the directory, in
 `~/.local/state/slurm-status/jobs`. Only you can read these files, and they are
@@ -115,6 +149,13 @@ A rerun uses the script and code as they are now, so fix the error first. It
 leaves out `--dependency`, because the first run had already started. Jobs
 started with plain `sbatch` cannot be rerun. To cover them as well, add
 `alias sbatch='slurm run'` to `~/.bashrc`.
+
+### Free nodes and limits
+
+`slurm free` lists the partitions by the nodes they share, with the maximum
+time, the memory per CPU, all waiting jobs and what one person may use at once.
+Below that it shows the free CPUs and memory of every node and how many of your
+jobs run there. Free memory is what Slurm has not promised to a job yet.
 
 ### Load on Slurm
 

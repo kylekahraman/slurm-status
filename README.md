@@ -43,6 +43,11 @@ RUNNING  17:21  ·  60s sample
   168999   cort_betas       cpu-m          0     0        -      0.0
 ```
 
+The dashboard RUNNING table shows elapsed time, time left, memory used against
+the requested memory, and average CPU cores used against the requested cores.
+CPU is the lifetime average from `sstat`, so it lags a short spike. It turns
+green above 0.4 cores, yellow below 0.4, and red below 0.05.
+
 `slurm ps 168445` drills into one job and lists every task. `BUSY` counts tasks
 whose CPU time grew during the sample, which answers whether the array is
 working or mostly waiting. Slurm writes `sstat` counters roughly every 30 to 60
@@ -56,7 +61,8 @@ throughput from `/proc/diskstats`. The measurement is read-only: it writes no
 test files. GPFS traffic is network traffic and does not appear in the local
 disk rate.
 
-`slurm w` is display-only, so it omits the shortcut footer.
+`slurm w` refreshes every 5 s by default and accepts `q` to quit and `r` to
+refresh now. Colors stay on in watch mode.
 
 Set `FS_PATHS` in the config to choose other paths (colon-separated):
 

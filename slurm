@@ -54,7 +54,7 @@ log_dirs() {  # newline-separated existing log directories
     ) | awk '!seen[$0]++'
 }
 
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+if { [ -t 1 ] || [ -n "${SLURM_WATCH:-}" ]; } && [ -z "${NO_COLOR:-}" ]; then
     CR=$'\033[31m' CG=$'\033[32m' CY=$'\033[33m' CD=$'\033[2m' C0=$'\033[0m'
 else
     CR='' CG='' CY='' CD='' C0=''
@@ -142,14 +142,14 @@ progress() {  # done total -> "[####........] done/total"
 
 cmd_dashboard() {
     local now rows line base range id name state elapsed left mem cpus reason node
-    local key total done_n usage bar label dep
+    local key total done_n usage bar label dep cpu c cpuf memval
     local -a order=() running=() queued=() fails=() acct_rows=()
     local run_n=0 pend_n=0 fail_n=0
 
     now=$(date +%H:%M)
     mapfile -t rows < <(squeue --me -h -t R,PD -o "%i|%j|%T|%M|%L|%m|%C|%r|%R|%P" 2>/dev/null)
 
-    declare -A g_name g_left g_mem g_reason g_node g_total g_run g_first g_arr g_range g_part
+    declare -A g_name g_left g_mem g_reason g_node g_total g_run g_first g_arr g_range g_part g_elapsed g_cpus
     for line in "${rows[@]}"; do
         IFS='|' read -r id name state elapsed left mem cpus reason node part <<<"$line"
         key=${id%%_*}
@@ -171,7 +171,11 @@ cmd_dashboard() {
         if [[ $state == RUNNING ]]; then
             g_run[$key]=$((g_run[$key] + 1))
             run_n=$((run_n + 1))
-            [[ -z ${g_first[$key]:-} ]] && g_first[$key]=$id
+            if [[ -z ${g_first[$key]:-} ]]; then
+                g_first[$key]=$id
+                g_elapsed[$key]=$elapsed
+                g_cpus[$key]=$cpus
+            fi
         else
             local n_pend=1 r=''
             if [[ $id == *"["* ]]; then
@@ -222,24 +226,34 @@ cmd_dashboard() {
 
     if ((${#running[@]})); then
         printf '\n%sRUNNING%s\n' "$CD" "$C0"
-        printf '  %-8s %-16s %-9s %8s  %-9s  %s\n' JOBID NAME PARTITION LEFT MEM DETAIL
+        printf '  %-8s %-16s %-9s %8s %8s  %-10s %-6s %s\n' JOBID NAME PARTITION ELAPSED LEFT MEM CPU DETAIL
         for key in "${running[@]}"; do
             left=${g_left[$key]}
             mem=$(reqmem "${g_mem[$key]}")
+            usage=$(mem_used "${g_first[$key]}")
+            memval="${usage:-?}/$mem"
+            cpu=$(cpu_used "${g_first[$key]}" "${g_elapsed[$key]:-0}" "${g_cpus[$key]:-1}")
+            c=$C0
+            if [[ -n $cpu ]]; then
+                case $(awk -v v="${cpu%%/*}" 'BEGIN { print (v < 0.05 ? "r" : (v < 0.4 ? "y" : "g")) }') in
+                    r) c=$CR ;;
+                    y) c=$CY ;;
+                    g) c=$CG ;;
+                esac
+            fi
             if ((g_total[$key] > 1)); then
                 done_n=$(array_done "$key")
                 ((g_total[$key] < done_n + g_run[$key])) && g_total[$key]=$((done_n + g_run[$key]))
-                usage=$(mem_used "${g_first[$key]}")
                 bar=$(progress "$done_n" "${g_total[$key]}")
                 label=${g_name[$key]}
                 [[ -n ${g_range[$key]} ]] && label+="[${g_range[$key]%%%*}]"
-                printf '  %-8s %-16s %-9s %8s  %-9s  %s%s · %d running%s\n' \
-                    "$key" "${label:0:16}" "${g_part[$key]}" "$left" "${usage:+$usage/task}" \
-                    "$CG" "$bar" "${g_run[$key]}" "$C0"
+                printf '  %-8s %-16s %-9s %8s %8s  %-10s %s%-6s%s %s%s · %d running%s\n' \
+                    "$key" "${label:0:16}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
+                    "$c" "$cpu" "$C0" "$CG" "$bar" "${g_run[$key]}" "$C0"
             else
-                usage=$(mem_used "$key")
-                printf '  %-8s %-16s %-9s %8s  %-9s  %s\n' \
-                    "$key" "${g_name[$key]:0:16}" "${g_part[$key]}" "$left" "${usage:+$usage/$mem}" "${g_node[$key]}"
+                printf '  %-8s %-16s %-9s %8s %8s  %-10s %s%-6s%s %s\n' \
+                    "$key" "${g_name[$key]:0:16}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
+                    "$c" "$cpu" "$C0" "${g_node[$key]}"
             fi
         done
     fi
@@ -274,7 +288,9 @@ cmd_dashboard() {
         ((fail_n > 3)) && printf '  %s... %d more: slurm h%s\n' "$CD" "$((fail_n - 3))" "$C0"
     fi
 
-    if [[ -z ${SLURM_WATCH:-} ]]; then
+    if [[ -n ${SLURM_WATCH:-} ]]; then
+        printf '\n%s q quit   r refresh %s\n' "$CD" "$C0"
+    else
         printf '\n%s slurm l  follow log   slurm w  watch   slurm h  history %s\n' "$CD" "$C0"
     fi
 }
@@ -334,14 +350,28 @@ cmd_log() {
 }
 
 cmd_watch() {
-    local sec=${1:-5}
-    if command -v watch >/dev/null 2>&1; then
-        exec env SLURM_WATCH=1 watch -c -n "$sec" -t "$SELF"
-    fi
+    local sec=${1:-5} key rc
+    [[ $sec =~ ^[0-9]+$ ]] || die "usage: slurm w [seconds]"
     while :; do
         clear
         SLURM_WATCH=1 "$SELF"
-        sleep "$sec"
+        if [ ! -t 0 ]; then
+            sleep "$sec"
+            continue
+        fi
+        while :; do
+            key=''
+            IFS= read -rsn1 -t "$sec" key
+            rc=$?
+            if ((rc == 0)); then
+                case $key in
+                    q | Q) return 0 ;;
+                    r | R) break ;;
+                esac
+            else
+                break
+            fi
+        done
     done
 }
 
@@ -526,6 +556,22 @@ elapsed_sec() {
         s=$b
     fi
     printf '%d' $((10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s))
+}
+
+cpu_used() {  # jobid elapsed cpus -> "used/requested" average cores, empty if no sstat
+    local id=$1 elapsed=$2 cpus=${3:-1} t sum=0 n=0 v es
+    [[ $cpus =~ ^[0-9]+$ ]] && ((cpus > 0)) || cpus=1
+    es=$(elapsed_sec "$elapsed")
+    ((es > 0)) || return 0
+    while IFS= read -r t; do
+        [[ -n $t && $t != 0 ]] || continue
+        v=$(elapsed_sec "$t")
+        sum=$((sum + v))
+        n=$((n + 1))
+    done < <(sstat -j "${id}.batch" -n -P --format=AveCPU 2>/dev/null)
+    ((n > 0)) || return 0
+    awk -v s="$sum" -v n="$n" -v e="$es" -v c="$cpus" \
+        'BEGIN { printf "%.1f/%d", s / n / e, c }'
 }
 
 fmt_sec() {

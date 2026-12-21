@@ -87,13 +87,6 @@ reqmem() {  # "8Gn" -> "8G"
     printf '%s' "${m%[nc]}"
 }
 
-mem_used() {  # jobid -> "2.1G" (empty if not running)
-    local raw
-    raw=$(sstat -j "${1}.batch" -n -P --format=MaxRSS 2>/dev/null | head -n1)
-    raw=${raw%K}
-    [[ $raw =~ ^[0-9]+$ ]] && hbytes "$raw"
-}
-
 range_size() {  # "1-47%47" -> 47
     local spec=${1:-} part a b n=0
     spec=${spec%%%*}
@@ -230,9 +223,10 @@ cmd_dashboard() {
         for key in "${running[@]}"; do
             left=${g_left[$key]}
             mem=$(reqmem "${g_mem[$key]}")
-            usage=$(mem_used "${g_first[$key]}")
+            IFS='|' read -r usage cpu < <(
+                job_usage "${g_first[$key]}" "${g_elapsed[$key]:-0}" "${g_cpus[$key]:-1}"
+            )
             memval="${usage:-?}/$mem"
-            cpu=$(cpu_used "${g_first[$key]}" "${g_elapsed[$key]:-0}" "${g_cpus[$key]:-1}")
             c=$C0
             if [[ -n $cpu ]]; then
                 case $(awk -v v="${cpu%%/*}" 'BEGIN { print (v < 0.05 ? "r" : (v < 0.4 ? "y" : "g")) }') in
@@ -558,20 +552,27 @@ elapsed_sec() {
     printf '%d' $((10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s))
 }
 
-cpu_used() {  # jobid elapsed cpus -> "used/requested" average cores, empty if no sstat
-    local id=$1 elapsed=$2 cpus=${3:-1} t sum=0 n=0 v es
+job_usage() {  # jobid elapsed cpus -> "mem|used/requested cores", one sstat call
+    local id=$1 elapsed=$2 cpus=${3:-1} t rss sum=0 n=0 v m=0 mk='' es cpu='' mem=''
     [[ $cpus =~ ^[0-9]+$ ]] && ((cpus > 0)) || cpus=1
     es=$(elapsed_sec "$elapsed")
-    ((es > 0)) || return 0
-    while IFS= read -r t; do
-        [[ -n $t && $t != 0 ]] || continue
-        v=$(elapsed_sec "$t")
-        sum=$((sum + v))
-        n=$((n + 1))
-    done < <(sstat -j "${id}.batch" -n -P --format=AveCPU 2>/dev/null)
-    ((n > 0)) || return 0
-    awk -v s="$sum" -v n="$n" -v e="$es" -v c="$cpus" \
-        'BEGIN { printf "%.1f/%d", s / n / e, c }'
+    while IFS='|' read -r t rss; do
+        [[ -n $t && $t != 0 ]] && {
+            v=$(elapsed_sec "$t")
+            sum=$((sum + v))
+            n=$((n + 1))
+        }
+        if [[ -n $rss && $rss != 0 ]]; then
+            mk=$(mem_kib "$rss")
+            ((mk > m)) && m=$mk
+        fi
+    done < <(sstat -j "${id}.batch" -n -P --format=AveCPU,MaxRSS 2>/dev/null)
+    ((m > 0)) && mem=$(hbytes "$m")
+    if ((n > 0 && es > 0)); then
+        cpu=$(awk -v s="$sum" -v n="$n" -v e="$es" -v c="$cpus" \
+            'BEGIN { printf "%.1f/%d", s / n / e, c }')
+    fi
+    printf '%s|%s' "$mem" "$cpu"
 }
 
 fmt_sec() {

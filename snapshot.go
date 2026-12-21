@@ -32,7 +32,18 @@ type jobGroup struct {
 }
 
 type acctEntry struct {
-	ID, State, Elapsed, ExitCode, End, Part, Name string
+	ID, State, Elapsed, ExitCode, End, Part, Raw string
+	ReqMem, Cpus, Limit, WorkDir, Name           string
+	RSS                                          int64 // KiB, highest step; only without -X
+}
+
+// reqMem is the memory request of the whole job. Slurm marks a request per
+// CPU with a c, as in 4Gc.
+func (e acctEntry) reqMem() string {
+	if n, err := strconv.ParseInt(e.Cpus, 10, 64); err == nil && strings.HasSuffix(e.ReqMem, "c") {
+		return hbytes(memKib(reqmem(e.ReqMem)) * n)
+	}
+	return reqmem(e.ReqMem)
 }
 
 type snapshot struct {
@@ -109,25 +120,37 @@ func parseDep(v string) string {
 	return v
 }
 
-const acctFormat = "--format=JobID,State,Elapsed,ExitCode,End,Partition,JobName"
+const acctFormat = "--format=JobID,State,Elapsed,ExitCode,End,Partition,JobIDRaw,MaxRSS,ReqMem,NCPUS,Timelimit,WorkDir,JobName"
 
 func parseAcct(out string) []acctEntry {
 	var rows []acctEntry
 	for _, line := range strings.Split(out, "\n") {
-		f := strings.SplitN(line, "|", 7)
-		if len(f) < 7 {
+		f := strings.SplitN(line, "|", 13)
+		if len(f) < 13 {
+			continue
+		}
+		if job, _, step := strings.Cut(f[0], "."); step {
+			if n := len(rows); n > 0 && rows[n-1].ID == job {
+				rows[n-1].RSS = max(rows[n-1].RSS, memKib(f[7]))
+			}
 			continue
 		}
 		state, _, _ := strings.Cut(f[1], " ") // "CANCELLED by 1234"
-		rows = append(rows, acctEntry{f[0], state, f[2], f[3], f[4], f[5], f[6]})
+		rows = append(rows, acctEntry{ID: f[0], State: state, Elapsed: f[2], ExitCode: f[3], End: f[4], Part: f[5],
+			Raw: f[6], RSS: memKib(f[7]), ReqMem: f[8], Cpus: f[9], Limit: f[10], WorkDir: f[11], Name: f[12]})
 	}
 	return rows
 }
 
 // loadAcct returns the jobs of the last 24 hours, so a failure from the
-// evening is still visible the next morning.
-func loadAcct() ([]acctEntry, error) {
-	out, err := query(15*time.Second, "sacct", "-S", "now-24hours", "-X", "-n", "-P", acctFormat)
+// evening is still visible the next morning. The steps hold the memory use, but
+// take Slurm about three times as long.
+func loadAcct(steps bool) ([]acctEntry, error) {
+	args := []string{"-S", "now-24hours", "-n", "-P", acctFormat}
+	if !steps {
+		args = append(args, "-X")
+	}
+	out, err := query(15*time.Second, "sacct", args...)
 	return parseAcct(out), err
 }
 
@@ -178,7 +201,7 @@ func loadArrays(ids []string) map[string][]acctEntry {
 	if len(ids) == 0 {
 		return res
 	}
-	out := runCmd(15*time.Second, "sacct", "-j", strings.Join(ids, ","), "-X", "-n", "-P", acctFormat)
+	out := runCmd(15*time.Second, "sacct", "-j", strings.Join(ids, ","), "-n", "-P", acctFormat)
 	for _, e := range parseAcct(out) {
 		key, _, _ := strings.Cut(e.ID, "_")
 		res[key] = append(res[key], e)
@@ -188,8 +211,9 @@ func loadArrays(ids []string) map[string][]acctEntry {
 
 // takeSnapshot collects everything the dashboard shows. The number of Slurm
 // calls does not grow with the number of jobs. prev is the last snapshot, or
-// nil; focus is an array whose finished tasks are wanted as well.
-func takeSnapshot(prev *snapshot, focus string, force bool) *snapshot {
+// nil; focus is an array whose finished tasks are wanted as well; steps adds
+// the memory use of ended jobs.
+func takeSnapshot(prev *snapshot, focus string, force, steps bool) *snapshot {
 	start := time.Now()
 	s := &snapshot{diskAt: start}
 	s.diskR, s.diskW = readDiskSectors()
@@ -200,7 +224,7 @@ func takeSnapshot(prev *snapshot, focus string, force bool) *snapshot {
 		wg.Add(1)
 		go func() { defer wg.Done(); f() }()
 	}
-	history := func() { s.acct, s.acctErr = loadAcct() }
+	history := func() { s.acct, s.acctErr = loadAcct(steps) }
 	if slow {
 		run(history)
 		run(func() { s.fs = fsLine() })

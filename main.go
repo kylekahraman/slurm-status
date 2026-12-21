@@ -18,6 +18,7 @@ const (
 	ansiRed   = "\x1b[31m"
 	ansiGreen = "\x1b[32m"
 	ansiYel   = "\x1b[33m"
+	ansiCyan  = "\x1b[36m"
 	ansiDim   = "\x1b[2m"
 	ansiReset = "\x1b[0m"
 )
@@ -42,6 +43,7 @@ func color(code, s string) string {
 func dim(s string) string    { return color(ansiDim, s) }
 func red(s string) string    { return color(ansiRed, s) }
 func green(s string) string  { return color(ansiGreen, s) }
+func cyan(s string) string   { return color(ansiCyan, s) }
 func yellow(s string) string { return color(ansiYel, s) }
 
 func die(format string, a ...any) {
@@ -372,39 +374,14 @@ func projectLogDirs(work string) []string {
 		return nil
 	}
 	var dirs []string
-	for _, sub := range []string{"cluster/slurm/logs", "logs", "output/logs", "output/logs/*", "."} {
+	for _, sub := range []string{"cluster/slurm/logs", "logs", "output/logs"} {
 		dirs = append(dirs, filepath.Join(work, sub))
 	}
-	return dirs
+	nested, _ := filepath.Glob(filepath.Join(work, "output", "logs", "*"))
+	return append(append(dirs, nested...), work)
 }
 
-func findLog(dirs, ids []string) string {
-	for _, id := range ids {
-		for _, dir := range dirs {
-			for _, ext := range []string{".out", ".log", ".err"} {
-				if f := newestIDMatch(dir, id, ext); f != "" {
-					return f
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// newestIDMatch finds the newest log named after a job. The ID must not be
-// part of a longer number: 100_1 must not match 100_12.
-func newestIDMatch(dir, id, ext string) string {
-	matches, _ := filepath.Glob(filepath.Join(dir, "*"+id+"*"+ext))
-	digit := func(s string, i int) bool { return i >= 0 && i < len(s) && s[i] >= '0' && s[i] <= '9' }
-	var exact []string
-	for _, m := range matches {
-		base := filepath.Base(m)
-		if i := strings.LastIndex(base, id); !digit(base, i-1) && !digit(base, i+len(id)) {
-			exact = append(exact, m)
-		}
-	}
-	return newestOf(exact)
-}
+func findLog(dirs, ids []string) string { return logIndex{}.find(dirs, ids) }
 
 func newestMatch(pattern string) string {
 	matches, err := filepath.Glob(pattern)
@@ -524,6 +501,10 @@ func main() {
 		cmdFailed()
 	case "l", "log", "logs":
 		must(cmdLog(argOr(args, 1, "")))
+	case "c", "done", "completed":
+		cmdDone()
+	case "t", "tasks":
+		must(cmdTasks(argOr(args, 1, "")))
 	case "w", "watch", "tui":
 		sec := 5
 		if len(args) > 1 {

@@ -37,27 +37,97 @@ func cmdQueue() {
 	}
 }
 
+// cmdHistory lists the last n jobs, newest first, with one row per array.
 func cmdHistory(n int) {
-	rows, err := loadAcct()
+	rows, err := loadAcct(true)
 	must(err)
-	fmt.Printf("%-12s %-20s %-10s %-11s %-10s %s\n", "JOBID", "NAME", "PARTITION", "STATE", "ELAPSED", "END")
-	rows = rows[max(0, len(rows)-n):]
-	for i := len(rows) - 1; i >= 0; i-- {
-		e := rows[i]
-		fmt.Printf("%-12s %-20s %-10s %-11s %-10s %s\n",
-			trunc(e.ID, 12), trunc(e.Name, 20), trunc(e.Part, 10), e.State, e.Elapsed, endTime(e.End))
+	jobs := endedJobs(rows, func(acctEntry) bool { return true })
+	fmt.Println(dim(fmt.Sprintf("%-8s %-20s %-10s %-9s  %-24s %s", "JOBID", "NAME", "TIME", "END", "RESULT", "MEMORY")))
+	for _, line := range historyLines(rows, jobs[:min(n, len(jobs))]) {
+		fmt.Println(line)
+	}
+}
+
+func historyLines(rows []acctEntry, jobs []*endedJob) []string {
+	tasks := map[string][]acctEntry{}
+	for _, e := range rows {
+		key, _, _ := strings.Cut(e.ID, "_")
+		tasks[key] = append(tasks[key], e)
+	}
+	var lines []string
+	for _, j := range jobs {
+		count := map[string]int{}
+		for _, e := range tasks[j.key] {
+			size, state := 1, e.State
+			if _, spec, ok := strings.Cut(e.ID, "_["); ok {
+				size = max(1, parseRangeSize(strings.TrimSuffix(spec, "]")))
+			}
+			if isFailState(state) {
+				state = "FAILED"
+			}
+			count[state] += size
+		}
+		var result []string
+		visible := 0
+		add := func(state, word string, paint func(string) string) {
+			if count[state] == 0 {
+				return
+			}
+			text := word
+			if j.array {
+				text = fmt.Sprintf("%d %s", count[state], word)
+			}
+			visible += len(text)
+			if len(result) > 0 {
+				visible += 2
+			}
+			result = append(result, paint(text))
+		}
+		add("FAILED", "failed", red)
+		add("RUNNING", "running", cyan)
+		add("PENDING", "waiting", yellow)
+		add("COMPLETED", "done", green)
+		add("CANCELLED", "cancelled", yellow)
+		if len(result) == 0 { // rare states such as REQUEUED or PREEMPTED
+			word := strings.ToLower(j.last.State)
+			result, visible = []string{word}, len(word)
+		}
+		end := fmt.Sprintf("%-9s", endTime(j.last.End))
+		lines = append(lines, strings.TrimRight(fmt.Sprintf("%-8s %-20s %-10s %s  %s%s %s",
+			j.key, trunc(j.last.Name, 20), j.took(), dim(end),
+			strings.Join(result, ", "), strings.Repeat(" ", max(0, 24-visible)), usedMem(j.peak)), " "))
+	}
+	return lines
+}
+
+func cmdDone() {
+	rows, err := loadAcct(true)
+	must(err)
+	done := endedJobs(rows, func(e acctEntry) bool { return e.State == "COMPLETED" })
+	if len(done) == 0 {
+		fmt.Println("no finished jobs in the last 24 hours")
+	}
+	for _, r := range doneRows(&snapshot{acct: rows}, listOpts{}) {
+		fmt.Println(r.text)
 	}
 }
 
 func cmdFailed() {
-	rows, err := loadAcct()
+	rows, err := loadAcct(false)
 	must(err)
-	fails := failedEntries(rows)
-	if len(fails) == 0 {
+	s := &snapshot{acct: rows}
+	var logs []acctEntry
+	for _, j := range endedJobs(rows, func(e acctEntry) bool { return isFailState(e.State) }) {
+		if needsLog(j.last) {
+			logs = append(logs, j.last)
+		}
+	}
+	lines, _ := failedRows(s, listOpts{reasons: loadReasons(logs, rows)})
+	if len(lines) == 0 {
 		fmt.Println("no failed jobs in the last 24 hours")
 	}
-	for _, e := range fails {
-		fmt.Println(failRow(e).text)
+	for _, r := range lines {
+		fmt.Println(r.text)
 	}
 }
 
@@ -647,8 +717,10 @@ func cmdDirs() {
 func cmdHelp() {
 	fmt.Print(`slurm              dashboard: running, queued, recent failures
 slurm q            queue, one line per job
-slurm h [n]        jobs of the last 24 hours (default 15)
-slurm f            every failed job of the last 24 hours
+slurm h [n]        last jobs of the last 24 hours, one line per array (default 15)
+slurm c            completed jobs of the last 24 hours
+slurm f            failed jobs of the last 24 hours, with the error from the log
+slurm t <id>       time per task and subject of an array, slowest first
 slurm l [id]       follow the log of a job or array task
 slurm w [sec]      live view with logs, array tasks and cancel (default 5 s)
 slurm why <id>     why a job is pending, or how it ended

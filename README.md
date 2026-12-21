@@ -20,8 +20,10 @@ REQ  10 tasks · 10 cpus · 120.0G RAM reserved
 | --- | --- |
 | `slurm` | dashboard: running, queued, recent failures |
 | `slurm q` | queue, one line per job or array task |
-| `slurm h [n]` | jobs of the last 24 hours (default 15) |
-| `slurm f` | every failed job of the last 24 hours, newest first |
+| `slurm h [n]` | last jobs of the last 24 hours, one line per array (default 15) |
+| `slurm c` | completed jobs of the last 24 hours, with time and memory used |
+| `slurm f` | failed jobs of the last 24 hours, with the error from the log |
+| `slurm t <id>` | time per task and subject of an array, slowest first |
 | `slurm l [id]` | follow the log of a job or array task; no ID means the newest running job |
 | `slurm w [sec]` | live view with logs, array tasks and cancel (default 5 s) |
 | `slurm why <id>` | why a job is pending, or how it ended |
@@ -62,7 +64,11 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 | Key | Action |
 | --- | --- |
 | up/down or `j`/`k`, `g`/`G` | move, jump to the first or last job |
+| `tab`, `shift+tab` | next or previous section |
+| `space` | fold the section, or open it again |
+| `/` | show only jobs whose name or ID contains a text; `esc` clears it |
 | `enter` | open an array's tasks, or the log of a single job |
+| `s` | on the task screen: sort by time, slowest first |
 | `l` | follow the log; `up` scrolls back, `G` follows again |
 | `y`, `i` | `slurm why` or `slurm io` for the selected job |
 | `x` | cancel the job, array or task, after a `y` |
@@ -70,8 +76,18 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 | `esc`, `q` | back, quit |
 
 Below the queue it lists the failed and the successful jobs of the last 24
-hours, newest first. Successful tasks of an array share one line; `enter` opens
-them.
+hours, newest first, with one line per array. A failure shows the error from its
+log: the last exception, else the last line that sounds like one. For an array
+this is the error of the task that failed last. When a job leaves the queue, the
+bottom line says so and the terminal bell rings.
+
+The task screen of an array shows each task's subject and time. The subject is
+the first `sub-...` label, or a code such as `ml160216`, at the start of the
+task's log. The estimate of the time to go assumes that the other tasks take the
+median time.
+
+A `~` marks the median time of an array's tasks. `used 5.2G of 12G` is the
+highest `MaxRSS` against the request of that task.
 
 If Slurm stops answering, the last known queue stays on screen with the error
 in red.

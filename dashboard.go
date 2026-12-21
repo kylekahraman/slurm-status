@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -100,36 +99,11 @@ func fsLine() string {
 	return strings.Join(parts, " · ")
 }
 
-func progressBar(done, total int) string {
-	const width = 8
-	fill := 0
-	if total > 0 {
-		fill = done * width / total
-	}
-	var b strings.Builder
-	b.WriteByte('[')
-	for i := 0; i < width; i++ {
-		if i < fill {
-			b.WriteByte('#')
-		} else {
-			b.WriteByte('.')
-		}
-	}
-	b.WriteByte(']')
-	return fmt.Sprintf("%s %d/%d", b.String(), done, total)
-}
-
 func trunc(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n])
 	}
 	return s
-}
-
-// row is one dashboard line. Rows with an id can be selected in the TUI.
-type row struct {
-	text, id string
-	array    bool
 }
 
 func headerLines(s *snapshot) []string {
@@ -182,16 +156,7 @@ func memField(rss int64, req string, width int) string {
 	if used == "" {
 		used = "?"
 	}
-	field := fmt.Sprintf("%-*s", width, used+"/"+req)
-	if limit := memKib(req); limit > 0 {
-		switch pct := rss * 100 / limit; {
-		case pct >= 90:
-			return red(field)
-		case pct >= 75:
-			return yellow(field)
-		}
-	}
-	return field
+	return level(rss, memKib(req), fmt.Sprintf("%-*s", width, used+"/"+req))
 }
 
 func cpuField(u usage, sampled bool, cpus int) string {
@@ -216,139 +181,6 @@ func leftSec(left string) int64 {
 	return elapsedSec(left)
 }
 
-func failRow(e acctEntry) row {
-	return row{id: e.ID, text: fmt.Sprintf("%-11s %-18s %s %-10s %-9s %s",
-		e.ID, trunc(e.Name, 18), red(fmt.Sprintf("%-10s", trunc(e.State, 10))), e.Elapsed, "exit "+e.ExitCode, endTime(e.End))}
-}
-
-// bodyRows builds the job tables. failLimit 0 lists every failure.
-func bodyRows(s *snapshot, failLimit int) []row {
-	var rows []row
-	section := func(title, head string) {
-		if len(rows) > 0 {
-			rows = append(rows, row{})
-		}
-		rows = append(rows, row{text: dim(title)})
-		if head != "" {
-			rows = append(rows, row{text: dim(head)})
-		}
-	}
-	first := true
-	for _, g := range s.groups {
-		if g.Run == 0 {
-			continue
-		}
-		if first {
-			section("RUNNING", fmt.Sprintf("%-8s %-18s %-10s %10s %10s  %-11s %-7s %s", "JOBID", "NAME", "PARTITION", "ELAPSED", "LEFT", "MEM", "CPU", "DETAIL"))
-			first = false
-		}
-		t := g.Tasks[0]
-		for _, other := range g.Tasks[1:] {
-			if leftSec(other.Left) < leftSec(t.Left) {
-				t = other
-			}
-		}
-		detail := t.Node
-		if g.Total > 1 {
-			detail = green(progressBar(g.Done, g.Total)) + fmt.Sprintf(" · %d run", g.Run)
-			if g.Pend > 0 {
-				detail += fmt.Sprintf(" · %d wait", g.Pend)
-			}
-			if g.Failed > 0 {
-				detail += " · " + red(fmt.Sprintf("%d failed", g.Failed))
-			}
-		}
-		rows = append(rows, row{id: g.Key, array: g.isArray(), text: fmt.Sprintf("%-8s %-18s %-10s %10s %10s  %s %s %s",
-			g.Key, trunc(g.Name, 18), trunc(g.Part, 10), t.Elapsed, t.Left, memField(g.Usage.RSS, g.Mem, 11), cpuField(g.Usage, g.Sampled > 0, g.Cpus), detail)})
-	}
-	first = true
-	for _, g := range s.groups {
-		if g.Run > 0 {
-			continue
-		}
-		if first {
-			section("QUEUED", fmt.Sprintf("%-8s %-18s %-10s %8s  %s", "JOBID", "NAME", "PARTITION", "MEM", "WAITING"))
-			first = false
-		}
-		label := g.Name
-		if g.Range != "" {
-			label += "[" + g.Range + "]"
-		}
-		reason := g.Reason
-		if g.Dep != "" {
-			reason = "after " + strings.TrimSuffix(g.Dep, "_*")
-			if strings.HasSuffix(g.Dep, "_*") {
-				reason += " (all tasks)"
-			}
-		}
-		rows = append(rows, row{id: g.Key, array: g.isArray(), text: fmt.Sprintf("%-8s %-18s %-10s %8s  %s",
-			g.Key, trunc(label, 18), trunc(g.Part, 10), g.Mem, reason)})
-	}
-	if n := len(s.fails); n > 0 {
-		section(fmt.Sprintf("FAILED, LAST 24 H (%d)", n), "")
-		for i, e := range s.fails {
-			if failLimit > 0 && i == failLimit {
-				rows = append(rows, row{text: dim(fmt.Sprintf("... %d more: slurm f", n-i))})
-				break
-			}
-			rows = append(rows, failRow(e))
-		}
-	}
-	if done := doneRows(s); failLimit == 0 && len(done) > 0 {
-		section(fmt.Sprintf("DONE, LAST 24 H (%d)", s.doneN), "")
-		rows = append(rows, done...)
-	}
-	return rows
-}
-
-// doneRows lists the successful jobs, newest first, with one row per array.
-// Arrays that are still in the queue already show their progress there.
-func doneRows(s *snapshot) []row {
-	type group struct {
-		last  acctEntry
-		count int
-		array bool
-	}
-	groups := map[string]*group{}
-	for _, e := range s.acct {
-		if e.State != "COMPLETED" {
-			continue
-		}
-		key, _, array := strings.Cut(e.ID, "_")
-		g := groups[key]
-		if g == nil {
-			g = &group{last: e, array: array}
-			groups[key] = g
-		}
-		g.count++
-		if e.End > g.last.End {
-			g.last = e
-		}
-	}
-	for _, g := range s.groups {
-		delete(groups, g.Key)
-	}
-	keys := make([]string, 0, len(groups))
-	for key := range groups {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		a, b := groups[keys[i]].last.End, groups[keys[j]].last.End
-		return a > b || a == b && keys[i] > keys[j]
-	})
-	var rows []row
-	for _, key := range keys {
-		g := groups[key]
-		tasks := ""
-		if g.array {
-			tasks = fmt.Sprintf("%d tasks", g.count)
-		}
-		rows = append(rows, row{id: key, array: g.array, text: fmt.Sprintf("%-11s %-18s %s %-10s %-9s %s",
-			key, trunc(g.last.Name, 18), green(fmt.Sprintf("%-10s", "COMPLETED")), g.last.Elapsed, tasks, endTime(g.last.End))})
-	}
-	return rows
-}
-
 func (g *jobGroup) isArray() bool {
 	return g.Range != "" || g.Total > 1 || len(g.Tasks) > 0 && strings.Contains(g.Tasks[0].ID, "_")
 }
@@ -366,19 +198,19 @@ func endTime(end string) string {
 }
 
 func cmdDashboard() {
-	s := takeSnapshot(nil, "", false)
+	s := takeSnapshot(nil, "", false, false)
 	var b strings.Builder
 	for _, line := range headerLines(s) {
 		b.WriteString(line + "\n")
 	}
 	b.WriteByte('\n')
-	for _, r := range bodyRows(s, max(1, envInt("FAIL_SHOW", 5))) {
+	for _, r := range jobRows(s, listOpts{limit: max(1, envInt("FAIL_SHOW", 5))}) {
 		if r.text != "" {
 			b.WriteString("  " + r.text)
 		}
 		b.WriteByte('\n')
 	}
-	b.WriteString("\n" + dim(" slurm w  live view   slurm l  follow log   slurm f  failures ") + "\n")
+	b.WriteString("\n" + dim(" slurm w  live view   slurm l  follow log   slurm f  why jobs failed ") + "\n")
 	fmt.Print(b.String())
 	if errors.Join(s.queueErr, s.acctErr) != nil {
 		os.Exit(1)

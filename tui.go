@@ -6,9 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -38,7 +38,8 @@ type (
 		seq  int
 		text string
 	}
-	cancelMsg struct {
+	reasonsMsg struct{ found, subjects map[string]string }
+	cancelMsg  struct {
 		id  string
 		err error
 	}
@@ -56,7 +57,7 @@ type tui struct {
 	screen screen
 	back   screen // where log and text screens return to
 	array  string // array shown on the task screen
-	sel    [2]string
+	sel    [2]row
 	pos    [2]int // last row of the selection, used when the job is gone
 	top    [2]int // first visible row
 
@@ -65,6 +66,15 @@ type tui struct {
 	logPath string
 	lines   []string
 	scroll  int // lines above the end
+
+	folded     map[string]bool
+	filter     string
+	typing     bool              // the filter is being typed
+	reasons    map[string]string // errors from logs; ended jobs never change
+	subjects   map[string]string // by task ID
+	slowest    bool
+	readingLog bool
+	triedAt    time.Time // snapshot whose running tasks were searched
 
 	confirm string // job to cancel after y
 	notice  string
@@ -75,7 +85,7 @@ func cmdWatch(sec int) error {
 	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
 		return fmt.Errorf("slurm w needs a terminal; use plain slurm in scripts")
 	}
-	_, err := tea.NewProgram(&tui{every: time.Duration(sec) * time.Second, width: 100, height: 24}).Run()
+	_, err := tea.NewProgram(&tui{every: time.Duration(sec) * time.Second, width: 100, height: 24, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}).Run()
 	return err
 }
 
@@ -88,7 +98,7 @@ func (m *tui) refresh(force bool) tea.Cmd {
 	}
 	m.loading = true
 	prev, focus := m.snap, m.array
-	return func() tea.Msg { return snapMsg{takeSnapshot(prev, focus, force)} }
+	return func() tea.Msg { return snapMsg{takeSnapshot(prev, focus, force, true)} }
 }
 
 func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -96,14 +106,29 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 	case snapMsg:
+		ended := endedNotice(m.snap, msg.s)
 		m.snap, m.loading = msg.s, false
 		m.gen++
+		cmds := []tea.Cmd{m.readReasons()}
+		if ended != "" {
+			m.notice = ended
+			cmds = append(cmds, tea.Raw("\a"))
+		}
 		if m.again {
 			m.again = false
-			return m, m.refresh(true)
+			return m, tea.Batch(append(cmds, m.refresh(true))...)
 		}
 		gen := m.gen
-		return m, tea.Tick(m.every, func(time.Time) tea.Msg { return refreshMsg{gen} })
+		return m, tea.Batch(append(cmds, tea.Tick(m.every, func(time.Time) tea.Msg { return refreshMsg{gen} }))...)
+	case reasonsMsg:
+		m.readingLog = false
+		for id, text := range msg.found {
+			m.reasons[id] = text
+		}
+		for id, name := range msg.subjects {
+			m.subjects[id] = name
+		}
+		return m, m.readReasons()
 	case refreshMsg:
 		if msg.gen == m.gen && !m.paused {
 			return m, m.refresh(false)
@@ -167,6 +192,10 @@ func (m *tui) key(k string) tea.Cmd {
 		}
 	}
 	m.notice = ""
+	if m.typing {
+		m.keyFilter(k)
+		return nil
+	}
 	switch k {
 	case "p":
 		m.paused = !m.paused
@@ -213,13 +242,15 @@ func (m *tui) keyList(k string) tea.Cmd {
 	at := m.locate(rows)
 	move := func(step, count int) {
 		for i := at + step; i >= 0 && i < len(rows) && count > 0; i += step {
-			if rows[i].id != "" {
+			// Titles are a stop only when their jobs are hidden.
+			section, title := strings.CutPrefix(rows[i].key, "#")
+			if rows[i].id != "" || title && m.folded[section] {
 				at = i
 				count--
 			}
 		}
 		if at >= 0 {
-			m.sel[list], m.pos[list] = rows[at].id, at
+			m.sel[list], m.pos[list] = rows[at], at
 		}
 	}
 	switch k {
@@ -230,6 +261,15 @@ func (m *tui) keyList(k string) tea.Cmd {
 		}
 		if k == "q" {
 			return tea.Quit
+		}
+		m.filter = ""
+		return nil
+	case "/":
+		m.typing = list == screenJobs
+		return nil
+	case "tab", "shift+tab":
+		if next := nextSection(rows, at, k == "tab"); next >= 0 {
+			m.sel[list], m.pos[list] = rows[next], next
 		}
 		return nil
 	case "up", "k":
@@ -254,14 +294,26 @@ func (m *tui) keyList(k string) tea.Cmd {
 	if at < 0 {
 		return nil
 	}
+	if list == screenJobs && (k == "space" || k == "enter" && rows[at].id == "") {
+		m.fold(rows, at)
+		return nil
+	}
+	if list == screenTasks && k == "s" {
+		m.slowest = !m.slowest
+		m.sel[list], m.pos[list], m.top[list] = row{}, 0, 0
+		return nil
+	}
 	id := rows[at].id
+	if id == "" {
+		return nil
+	}
 	switch k {
 	case "enter", "right":
 		if list == screenJobs && rows[at].array {
 			m.screen, m.array = screenTasks, id
-			m.sel[screenTasks], m.pos[screenTasks], m.top[screenTasks] = "", 0, 0
+			m.sel[screenTasks], m.pos[screenTasks], m.top[screenTasks] = row{}, 0, 0
 			m.again = m.loading // the running one does not know this array yet
-			return m.refresh(false)
+			return tea.Batch(m.refresh(false), m.readReasons())
 		}
 		return m.openLog(id)
 	case "l":
@@ -278,6 +330,141 @@ func (m *tui) keyList(k string) tea.Cmd {
 		m.confirm = id
 	}
 	return nil
+}
+
+func (m *tui) keyFilter(k string) {
+	switch k {
+	case "enter":
+		m.typing = false
+	case "esc":
+		m.typing, m.filter = false, ""
+	case "backspace":
+		if r := []rune(m.filter); len(r) > 0 {
+			m.filter = string(r[:len(r)-1])
+		}
+	case "space":
+		m.filter += " "
+	default:
+		if utf8.RuneCountInString(k) == 1 {
+			m.filter += k
+		}
+	}
+}
+
+// fold opens or closes the section that row at belongs to.
+func (m *tui) fold(rows []row, at int) {
+	for at > 0 && !strings.HasPrefix(rows[at].key, "#") {
+		at--
+	}
+	section, ok := strings.CutPrefix(rows[at].key, "#")
+	if ok {
+		m.folded[section] = !m.folded[section]
+		m.sel[screenJobs], m.pos[screenJobs] = rows[at], at
+	}
+}
+
+// nextSection returns the first job of the next or previous section, or its
+// title when it is folded. It wraps around.
+func nextSection(rows []row, at int, forward bool) int {
+	var titles []int
+	current := 0
+	for i, r := range rows {
+		if strings.HasPrefix(r.key, "#") {
+			if i <= at {
+				current = len(titles)
+			}
+			titles = append(titles, i)
+		}
+	}
+	if len(titles) == 0 {
+		return -1
+	}
+	step := 1
+	if !forward {
+		step = len(titles) - 1
+	}
+	title := titles[(current+step)%len(titles)]
+	for i := title + 1; i < len(rows) && !strings.HasPrefix(rows[i].key, "#"); i++ {
+		if rows[i].id != "" {
+			return i
+		}
+	}
+	return title
+}
+
+// readReasons looks up the errors of failures on screen that are not known yet.
+func (m *tui) readReasons() tea.Cmd {
+	if m.readingLog || m.snap == nil {
+		return nil
+	}
+	var todo []acctEntry
+	want := func(e acctEntry) {
+		if _, known := m.reasons[e.ID]; !known && needsLog(e) && len(todo) < 20 {
+			todo = append(todo, e)
+		}
+	}
+	for _, j := range endedJobs(m.snap.acct, func(e acctEntry) bool { return isFailState(e.State) }) {
+		want(j.last)
+	}
+	for _, e := range m.snap.arrays[m.array] {
+		want(e)
+	}
+	// A running task may not have named its subject yet, so ask again, but
+	// only as often as history is loaded.
+	var unnamed []acctEntry
+	retry := m.triedAt != m.snap.slowAt
+	if m.array != "" {
+		items, _ := arrayTasks(m.snap, m.array)
+		for _, it := range items {
+			name, known := m.subjects[it.ID]
+			if it.State != "PENDING" && (!known || name == "" && it.State == "RUNNING" && retry) {
+				unnamed = append(unnamed, it.acctEntry)
+			}
+		}
+		m.triedAt = m.snap.slowAt
+	}
+	if len(todo)+len(unnamed) == 0 {
+		return nil
+	}
+	m.readingLog = true
+	history := append(append([]acctEntry{}, m.snap.arrays[m.array]...), m.snap.acct...)
+	return func() tea.Msg { return reasonsMsg{loadReasons(todo, history), loadSubjects(unnamed, history)} }
+}
+
+// endedNotice names a job that left the queue since the last refresh.
+func endedNotice(prev, s *snapshot) string {
+	if prev == nil || s.queueErr != nil {
+		return ""
+	}
+	queued := map[string]bool{}
+	for _, g := range s.groups {
+		queued[g.Key] = true
+	}
+	var done, failed []string
+	for _, g := range prev.groups {
+		if queued[g.Key] {
+			continue
+		}
+		label := g.Key + " " + g.Name
+		bad := false
+		for _, e := range s.fails {
+			key, _, _ := strings.Cut(e.ID, "_")
+			bad = bad || key == g.Key
+		}
+		if bad {
+			failed = append(failed, label)
+		} else {
+			done = append(done, label)
+		}
+	}
+	var parts []string
+	if len(failed) > 0 {
+		parts = append(parts, red("failed: "+strings.Join(failed, ", ")))
+	}
+	if len(done) > 0 {
+		parts = append(parts, green("ended: "+strings.Join(done, ", ")))
+	}
+	return strings.Join(parts, "  ")
 }
 
 func (m *tui) open(s screen, title string) int {
@@ -336,70 +523,14 @@ func (m *tui) rows() []row {
 	case m.snap == nil:
 		return []row{{text: dim("asking Slurm...")}}
 	case m.screen == screenTasks:
-		return taskRows(m.snap, m.array)
+		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects})
 	}
-	rows := bodyRows(m.snap, 0)
+	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, filter: m.filter, reasons: m.reasons})
+	if len(rows) == 0 && m.filter != "" {
+		return []row{{text: "no job matches " + m.filter}}
+	}
 	if len(rows) == 0 {
 		return []row{{text: "no jobs in the queue and no failures in the last 24 hours"}}
-	}
-	return rows
-}
-
-// taskRows lists the tasks of one array: failures, then running, then the rest.
-func taskRows(s *snapshot, key string) []row {
-	var g *jobGroup
-	live := map[string]task{}
-	for _, other := range s.groups {
-		if other.Key == key {
-			g = other
-			for _, t := range g.Tasks {
-				live[t.ID] = t
-			}
-		}
-	}
-	type item struct {
-		rank int
-		num  int
-		row  row
-	}
-	var items []item
-	add := func(rank int, id, state, elapsed, rest string) {
-		_, sub, _ := strings.Cut(id, "_")
-		num := 0
-		fmt.Sscanf(strings.TrimPrefix(sub, "["), "%d", &num)
-		items = append(items, item{rank, num, row{id: id, text: fmt.Sprintf("%-16s %s %10s  %s", trunc(id, 16), state, elapsed, rest)}})
-	}
-	for id, t := range live {
-		u, ok := s.usage[t.Raw]
-		add(1, id, green(fmt.Sprintf("%-13s", "RUNNING")), t.Elapsed,
-			memField(u.RSS, g.Mem, 11)+" "+cpuField(u, ok, g.Cpus)+" left "+t.Left+"  "+t.Node)
-	}
-	for _, e := range s.arrays[key] {
-		if _, ok := live[e.ID]; ok {
-			continue
-		}
-		state := fmt.Sprintf("%-13s", e.State)
-		switch {
-		case isFailState(e.State):
-			add(0, e.ID, red(state), e.Elapsed, "exit "+e.ExitCode+"  "+endTime(e.End))
-		case e.State == "PENDING":
-			add(2, e.ID, yellow(state), "-", "")
-		default:
-			add(3, e.ID, dim(state), e.Elapsed, endTime(e.End))
-		}
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].rank != items[j].rank {
-			return items[i].rank < items[j].rank
-		}
-		return items[i].num < items[j].num
-	})
-	rows := []row{{text: dim(fmt.Sprintf("%-16s %-13s %10s", "TASK", "STATE", "ELAPSED"))}}
-	if len(items) == 0 {
-		return append(rows, row{text: dim("loading...")})
-	}
-	for _, it := range items {
-		rows = append(rows, it.row)
 	}
 	return rows
 }
@@ -410,18 +541,31 @@ func (m *tui) locate(rows []row) int {
 	if m.screen > screenTasks {
 		return -1
 	}
-	near := -1
+	sel := m.sel[m.screen]
+	near, moved, first := -1, -1, -1
 	for i, r := range rows {
-		if r.id == "" {
+		if r.key == "" {
 			continue
 		}
-		if r.id == m.sel[m.screen] {
+		if r.key == sel.key {
 			m.pos[m.screen] = i
 			return i
+		}
+		if r.id != "" && r.id == sel.id && moved < 0 {
+			moved = i // the job went on to another section
+		}
+		if r.id != "" && first < 0 {
+			first = i
 		}
 		if near < 0 || i <= m.pos[m.screen] {
 			near = i
 		}
+	}
+	switch {
+	case moved >= 0:
+		return moved
+	case sel.key == "" && first >= 0:
+		return first
 	}
 	return near
 }
@@ -438,7 +582,14 @@ func (m *tui) header() []string {
 	}
 	switch m.screen {
 	case screenTasks:
-		lines = append(lines, "", yellow("array "+m.array))
+		name := ""
+		if e := m.snap.arrays[m.array]; len(e) > 0 {
+			name = "  " + e[0].Name
+		}
+		lines = append(lines[:1], yellow("array "+m.array+name))
+		if sum := taskSummary(m.snap, m.array, m.subjects); sum != "" {
+			lines = append(lines, sum)
+		}
 	case screenLog, screenText:
 		lines = append(lines[:1], yellow(m.title))
 	}
@@ -457,16 +608,20 @@ func (m *tui) footer() string {
 			}
 		}
 		return red("cancel "+what+"?") + "  y yes  any other key no"
+	case m.typing:
+		return "filter: " + m.filter + "_" + dim("   enter keep  esc clear")
 	case m.notice != "":
 		return m.notice
+	case m.screen == screenJobs && m.filter != "":
+		return yellow("filter: "+m.filter) + dim("   esc clear  / change")
 	case m.screen == screenLog:
 		return dim("esc back  up/down scroll  g top  G follow")
 	case m.screen == screenText:
 		return dim("esc back  up/down scroll")
 	case m.screen == screenTasks:
-		return dim("esc back  enter log  y why  i io  x cancel  r refresh  p pause")
+		return dim("esc back  enter log  s slowest first  y why  i io  x cancel  r refresh  p pause")
 	}
-	return dim("enter open  l log  y why  i io  x cancel  r refresh  p pause  q quit")
+	return dim("enter open  l log  y why  i io  x cancel  tab section  space fold  / filter  r refresh  p pause  q quit")
 }
 
 func (m *tui) bodyHeight() int { return max(1, m.height-len(m.header())-2) }

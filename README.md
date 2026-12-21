@@ -1,7 +1,7 @@
 # slurm-status
 
-Compact Slurm monitoring for a login node. One command, no dependencies
-beyond bash 4 and the usual Slurm clients.
+Compact Slurm monitoring for a login node. A single Go binary with no runtime
+dependencies beyond the Slurm clients.
 
 ```
 SLURM  15:51  ·  30 running  0 queued  ·  33 done
@@ -83,17 +83,20 @@ FS_PATHS=/mnt/hpc:/mnt/gitannex:/scratch
 ```bash
 git clone https://github.com/kylekahraman/slurm-status
 cd slurm-status
-./install.sh            # symlinks slurm into ~/bin
+./install.sh            # builds slurm and symlinks it into ~/bin
 ```
 
 Ensure `~/bin` is on `PATH` and remove any old `slurm()` function or alias from
-`~/.bashrc`, so the script is used instead.
+`~/.bashrc`.
 
-No cluster internet access: copy the single `slurm` file to the login node and
-put it on `PATH`.
+For the CoBIC cluster, cross-compile from the Mac and copy the binary:
 
-Requires bash 4 or newer. The CoBIC system `/bin/bash` is 3.2, so use a bash 4
-from the environment (`#!/usr/bin/env bash` picks up the first one on `PATH`).
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=ppc64le go build -o slurm-linux .
+```
+
+No cluster internet access is needed. Replace the file behind the `slurm`
+symlink with the binary.
 
 ## Log lookup order
 
@@ -117,7 +120,7 @@ LOG_DIRS=~/proj/logs:~/proj/output/logs/gb_runs
 ```
 
 `SLURM_LOG_DIRS` overrides the file, `SLURM_STATUS_CONFIG` points at another
-file. Defaults, checked relative to the current directory and the script
+file. Defaults, checked relative to the current directory and the binary
 location:
 
 ```

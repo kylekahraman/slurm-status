@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -12,8 +14,8 @@ import (
 )
 
 func watchKeys() []string {
-	_, running, queued, _, _, _, _, _ := loadDashboardGroups()
-	_, _, failN, fails := loadAcct()
+	_, running, queued, _, _, _, _, _, _ := loadDashboardGroups()
+	_, _, failN, fails, _ := loadAcct()
 	keys := append([]string{}, running...)
 	keys = append(keys, queued...)
 	show := envInt("FAIL_SHOW", 5)
@@ -121,7 +123,8 @@ func cmdWatch(sec int) error {
 	fdOut := int(os.Stdout.Fd())
 	if !term.IsTerminal(fdIn) || !term.IsTerminal(fdOut) {
 		for {
-			fmt.Print("\x1b[H\x1b[2J" + renderDashboard("", false, true))
+			out, _ := renderDashboard("", false, true)
+			fmt.Print("\x1b[H\x1b[2J" + out)
 			time.Sleep(time.Duration(sec) * time.Second)
 		}
 	}
@@ -132,6 +135,15 @@ func cmdWatch(sec int) error {
 	defer term.Restore(fdIn, oldState)
 	fmt.Print("\x1b[?25l")
 	defer fmt.Print("\x1b[?25h")
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		<-sig
+		term.Restore(fdIn, oldState)
+		fmt.Print("\x1b[?25h")
+		os.Exit(143)
+	}()
 
 	ch := make(chan byte, 128)
 	go func() {
@@ -147,12 +159,10 @@ func cmdWatch(sec int) error {
 		}
 	}()
 
-	jobs := watchKeys()
+	var jobs []string
 	selIdx := 0
 	selKey := ""
-	if len(jobs) > 0 {
-		selKey = jobs[0]
-	}
+	cmdCache = map[string]cmdResult{}
 	paused := false
 	var prev []string
 	fmt.Print("\x1b[H\x1b[2J")
@@ -188,13 +198,14 @@ func cmdWatch(sec int) error {
 		if err != nil || width <= 0 || height <= 0 {
 			width, height = 100, 24
 		}
-		frame := strings.TrimSuffix(renderDashboard(selKey, paused, true), "\n")
+		out, _ := renderDashboard(selKey, paused, true)
+		frame := strings.TrimSuffix(out, "\n")
 		lines := strings.Split(frame, "\n")
 		for i := range lines {
 			lines[i] = clipANSI(lines[i], width-1)
 		}
 		if len(lines) >= height || len(prev) >= height {
-			fmt.Print("\x1b[H\x1b[2J" + strings.Join(lines, "\n") + "\n")
+			fmt.Print("\x1b[H\x1b[2J" + strings.Join(lines, "\r\n") + "\r\n")
 			prev = nil
 		} else {
 			max := len(lines)
@@ -263,6 +274,7 @@ func cmdWatch(sec int) error {
 		case "q":
 			return nil
 		case "r":
+			cmdCache = map[string]cmdResult{}
 		case "p":
 			paused = !paused
 		case "j":
@@ -279,13 +291,14 @@ func cmdWatch(sec int) error {
 			if selKey == "" {
 				continue
 			}
+			cmdCache = map[string]cmdResult{}
 			out := watchAction(key[0], selKey)
-			fmt.Print("\x1b[H\x1b[2J")
-			fmt.Print(out)
 			if !strings.HasSuffix(out, "\n") {
-				fmt.Print("\n")
+				out += "\n"
 			}
-			fmt.Print("\n" + dim(" press any key to return ") + "\n")
+			out += "\n" + dim(" press any key to return ") + "\n"
+			// Raw mode does not turn a line feed into a new line.
+			fmt.Print("\x1b[H\x1b[2J" + strings.ReplaceAll(out, "\n", "\r\n"))
 			<-ch
 			for {
 				select {

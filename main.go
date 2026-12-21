@@ -39,9 +39,9 @@ func color(code, s string) string {
 	return code + s + ansiReset
 }
 
-func dim(s string) string   { return color(ansiDim, s) }
-func red(s string) string   { return color(ansiRed, s) }
-func green(s string) string { return color(ansiGreen, s) }
+func dim(s string) string    { return color(ansiDim, s) }
+func red(s string) string    { return color(ansiRed, s) }
+func green(s string) string  { return color(ansiGreen, s) }
 func yellow(s string) string { return color(ansiYel, s) }
 
 func die(format string, a ...any) {
@@ -98,7 +98,34 @@ func envInt(name string, fallback int) int {
 	return n
 }
 
+type cmdResult struct {
+	out string
+	err error
+}
+
+// cmdCache keeps command results between watch keypresses, so moving the
+// selection does not query the controller again. It is nil outside watch.
+var cmdCache map[string]cmdResult
+
 func runCmd(timeout time.Duration, name string, args ...string) string {
+	out, _ := query(timeout, name, args...)
+	return out
+}
+
+// query is runCmd for callers that must tell an empty answer from a failure.
+func query(timeout time.Duration, name string, args ...string) (string, error) {
+	key := name + "\x00" + strings.Join(args, "\x00")
+	if res, ok := cmdCache[key]; ok {
+		return res.out, res.err
+	}
+	out, err := execCmd(timeout, name, args...)
+	if cmdCache != nil {
+		cmdCache[key] = cmdResult{out, err}
+	}
+	return out, err
+}
+
+func execCmd(timeout time.Duration, name string, args ...string) (string, error) {
 	ctx := context.Background()
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -107,10 +134,16 @@ func runCmd(timeout time.Duration, name string, args ...string) string {
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()
-	if err != nil && len(out) == 0 {
-		return ""
+	if ctx.Err() != nil {
+		err = fmt.Errorf("%s: no answer within %s", name, timeout)
+	} else if ee, ok := err.(*exec.ExitError); ok {
+		msg := firstNonEmptyLine(string(ee.Stderr))
+		if msg == "" {
+			msg = ee.Error()
+		}
+		err = fmt.Errorf("%s: %s", name, msg)
 	}
-	return string(out)
+	return string(out), err
 }
 
 func firstLine(s string) string {
@@ -208,6 +241,9 @@ func elapsedSec(s string) int64 {
 	days := int64(0)
 	if i := strings.IndexByte(s, '-'); i >= 0 {
 		days, _ = strconv.ParseInt(s[:i], 10, 64)
+		if days > 36500 {
+			return 0 // sstat prints an "unset" counter as billions of days while a job ends
+		}
 		s = s[i+1:]
 	}
 	parts := strings.Split(s, ":")
@@ -300,7 +336,7 @@ func cmdLogPath(id string) (string, error) {
 	for _, key := range []string{"StdOut", "StdErr"} {
 		value := findToken(key + "=")
 		if value != "" {
-			if info, err := os.Stat(value); err == nil && !info.IsDir() {
+			if info, err := os.Stat(value); err == nil && info.Mode().IsRegular() {
 				return value, nil
 			}
 			if fallback == "" {
@@ -311,9 +347,9 @@ func cmdLogPath(id string) (string, error) {
 	if fallback != "" && strings.Contains(fallback, "%") {
 		arrayID := findToken("ArrayJobId=")
 		name := findToken("JobName=")
-		base := id
-		if i := strings.IndexByte(id, '_'); i >= 0 {
-			base = id[:i]
+		base, task, isTask := strings.Cut(id, "_")
+		if !isTask {
+			task = "*"
 		}
 		if arrayID == "" {
 			arrayID = base
@@ -322,7 +358,7 @@ func cmdLogPath(id string) (string, error) {
 		p = strings.ReplaceAll(p, "%A", arrayID)
 		p = strings.ReplaceAll(p, "%j", arrayID)
 		p = strings.ReplaceAll(p, "%x", name)
-		p = strings.ReplaceAll(p, "%a", "*")
+		p = strings.ReplaceAll(p, "%a", task)
 		if newestMatch(p) != "" {
 			return newestMatch(p), nil
 		}
@@ -455,6 +491,18 @@ func allDigits(s string) bool {
 	return true
 }
 
+// rawID returns the plain job ID of an array task. sstat and srun --jobid
+// know tasks only by that number, not by the 123_4 form.
+func rawID(id string) string {
+	if !strings.Contains(id, "_") {
+		return id
+	}
+	if raw := firstNonEmptyLine(runCmd(5*time.Second, "squeue", "-h", "-j", id, "-o", "%A")); raw != "" {
+		return raw
+	}
+	return id
+}
+
 func jobUsage(id, elapsed, cpus string) (mem string, cpu string) {
 	cpuCount, err := strconv.Atoi(cpus)
 	if err != nil || cpuCount <= 0 {
@@ -462,21 +510,6 @@ func jobUsage(id, elapsed, cpus string) (mem string, cpu string) {
 	}
 	es := elapsedSec(elapsed)
 	out := runCmd(5*time.Second, "sstat", "-j", id+".batch", "-n", "-P", "--format=AveCPU,MaxRSS")
-	if strings.TrimSpace(out) == "" && strings.Contains(id, "_") {
-		base := id[:strings.IndexByte(id, '_')]
-		all := runCmd(5*time.Second, "sstat", "-a", "-j", base, "-n", "-P", "--format=JobID,AveCPU,MaxRSS")
-		for _, line := range strings.Split(all, "\n") {
-			parts := strings.Split(line, "|")
-			if len(parts) < 3 {
-				continue
-			}
-			jid := parts[0]
-			if jid == id || strings.HasPrefix(jid, id+".") {
-				out = parts[1] + "|" + parts[2]
-				break
-			}
-		}
-	}
 	var sum, n int64
 	var maxMem int64
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
@@ -549,9 +582,11 @@ func main() {
 	case "h", "hist", "history":
 		n := 15
 		if len(args) > 1 {
-			if v, err := strconv.Atoi(args[1]); err == nil {
-				n = v
+			v, err := strconv.Atoi(args[1])
+			if err != nil || v <= 0 {
+				die("usage: slurm h [n]")
 			}
+			n = v
 		}
 		cmdHistory(n)
 	case "l", "log", "logs":
@@ -575,7 +610,7 @@ func main() {
 		interval := 10
 		if len(args) > 2 {
 			v, err := strconv.Atoi(args[2])
-			if err != nil || v < 0 {
+			if err != nil || v <= 0 {
 				die("usage: slurm ps [jobid] [seconds]")
 			}
 			interval = v

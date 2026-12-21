@@ -92,7 +92,7 @@ Ensure `~/bin` is on `PATH` and remove any old `slurm()` function or alias from
 For the CoBIC cluster, cross-compile from the Mac and copy the binary:
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=ppc64le go build -o slurm-linux .
+CGO_ENABLED=0 GOOS=linux GOARCH=ppc64le go build -ldflags="-s -w" -o slurm-linux .
 ```
 
 No cluster internet access is needed. Replace the file behind the `slurm`
@@ -143,6 +143,8 @@ Glob patterns are allowed. `slurm dirs` prints what is actually searched.
 - `ETA` comes from `[n/N]` markers in the log. Without markers, `slurm eta` uses
   the `chunk a-b` and `Image n done` lines of the gfb pipeline and fails
   otherwise.
-- `slurm io` probes the process through `srun --overlap`. If `srun` is blocked,
+- `slurm io` probes the largest process of that job through `srun --overlap`. If `srun` is blocked,
   it prints `(srun probe unavailable)`.
+- If `squeue` or `sacct` fails, the dashboard says so in red and exits with
+  status 1 instead of showing zero jobs.
 - Pending reasons are printed as Slurm states them.

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 
 type jobGroup struct {
 	Key, Name, Left, Mem, Reason, Node, Part string
-	Elapsed, Cpus, FirstID, Range            string
+	Elapsed, Cpus, FirstRaw, Range           string
 	Total, Run                               int
 	Arr                                      bool
 }
@@ -29,15 +30,15 @@ func isFailState(state string) bool {
 	return false
 }
 
-func loadDashboardGroups() (order, running, queued []string, groups map[string]*jobGroup, runN, pendN, runCpus int, runMem int64) {
-	out := runCmd(8*time.Second, "squeue", "--me", "-h", "-t", "R,PD", "-o", "%i|%j|%T|%M|%L|%m|%C|%r|%R|%P")
+func loadDashboardGroups() (order, running, queued []string, groups map[string]*jobGroup, runN, pendN, runCpus int, runMem int64, err error) {
+	out, err := query(8*time.Second, "squeue", "--me", "-h", "-t", "R,PD", "-o", "%i|%j|%T|%M|%L|%m|%C|%r|%R|%P|%A")
 	groups = map[string]*jobGroup{}
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
 			continue
 		}
 		f := strings.Split(line, "|")
-		for len(f) < 10 {
+		for len(f) < 11 {
 			f = append(f, "")
 		}
 		id, name, state, elapsed, left, mem, cpus, reason, node, part := f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]
@@ -65,8 +66,8 @@ func loadDashboardGroups() (order, running, queued []string, groups map[string]*
 				runCpus += n
 			}
 			runMem += memKib(reqmem(mem))
-			if g.FirstID == "" {
-				g.FirstID = id
+			if g.FirstRaw == "" {
+				g.FirstRaw = f[10]
 				g.Elapsed = elapsed
 				g.Cpus = cpus
 			}
@@ -105,8 +106,8 @@ func loadDashboardGroups() (order, running, queued []string, groups map[string]*
 	return
 }
 
-func loadAcct() (done, cancels, fails int, failRows []acctEntry) {
-	out := runCmd(8*time.Second, "sacct", "-S", "today", "-X", "-n", "-P", "--format=JobID,JobName,State,Elapsed,ExitCode")
+func loadAcct() (done, cancels, fails int, failRows []acctEntry, err error) {
+	out, err := query(8*time.Second, "sacct", "-S", "today", "-X", "-n", "-P", "--format=JobID,JobName,State,Elapsed,ExitCode")
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
 			continue
@@ -182,6 +183,9 @@ func readDiskSectors(devs map[string]bool) (readSec, writeSec int64) {
 }
 
 func ioRate() (string, bool) {
+	if res, ok := cmdCache["ioRate"]; ok {
+		return res.out, true
+	}
 	if _, err := os.Stat("/proc/diskstats"); err != nil {
 		return "", false
 	}
@@ -204,7 +208,11 @@ func ioRate() (string, bool) {
 	if dw < 0 {
 		dw = 0
 	}
-	return fmt.Sprintf("r %s/s w %s/s", hbytesB(dr), hbytesB(dw)), true
+	rate := fmt.Sprintf("r %s/s w %s/s", hbytesB(dr), hbytesB(dw))
+	if cmdCache != nil {
+		cmdCache["ioRate"] = cmdResult{out: rate}
+	}
+	return rate, true
 }
 
 func fsLine() string {
@@ -290,21 +298,26 @@ func progressBar(done, total int) string {
 	return fmt.Sprintf("%s %d/%d", b.String(), done, total)
 }
 
-func truncBytes(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+func trunc(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
 	}
 	return s
 }
 
-func renderDashboard(selected string, paused, watch bool) string {
-	_, running, queued, groups, runN, pendN, runCpus, runMem := loadDashboardGroups()
-	doneN, cancelN, failN, fails := loadAcct()
+func renderDashboard(selected string, paused, watch bool) (string, error) {
+	_, running, queued, groups, runN, pendN, runCpus, runMem, queueErr := loadDashboardGroups()
+	doneN, cancelN, failN, fails, acctErr := loadAcct()
+	loadErr := errors.Join(queueErr, acctErr)
 	var b strings.Builder
 	now := time.Now().Format("15:04")
 
 	b.WriteString(dim("SLURM"))
-	fmt.Fprintf(&b, "  %s  ·  %d running  %d queued", now, runN, pendN)
+	if queueErr != nil {
+		fmt.Fprintf(&b, "  %s  ·  %s", now, red("queue unknown"))
+	} else {
+		fmt.Fprintf(&b, "  %s  ·  %d running  %d queued", now, runN, pendN)
+	}
 	if doneN > 0 {
 		fmt.Fprintf(&b, "  ·  %d done", doneN)
 	}
@@ -315,6 +328,9 @@ func renderDashboard(selected string, paused, watch bool) string {
 		b.WriteString("  ·  " + yellow(fmt.Sprintf("%d cancelled", cancelN)))
 	}
 	b.WriteByte('\n')
+	if loadErr != nil {
+		b.WriteString(red(loadErr.Error()) + "\n")
+	}
 	if line := fsLine(); line != "" {
 		b.WriteString(line + "\n")
 	}
@@ -332,7 +348,7 @@ func renderDashboard(selected string, paused, watch bool) string {
 				mark = yellow("> ")
 			}
 			mem := reqmem(g.Mem)
-			usage, cpu := jobUsage(g.FirstID, g.Elapsed, g.Cpus)
+			usage, cpu := jobUsage(g.FirstRaw, g.Elapsed, g.Cpus)
 			if usage == "" {
 				usage = "?"
 			}
@@ -361,10 +377,10 @@ func renderDashboard(selected string, paused, watch bool) string {
 					label += "[" + strings.SplitN(g.Range, "%", 2)[0] + "]"
 				}
 				fmt.Fprintf(&b, "%s%-8s %-15s %-10s %8s %8s  %-9s %s %s · %d run\n",
-					mark, key, truncBytes(label, 15), g.Part, g.Elapsed, g.Left, memVal, cpuField, green(bar), g.Run)
+					mark, key, trunc(label, 15), g.Part, g.Elapsed, g.Left, memVal, cpuField, green(bar), g.Run)
 			} else {
 				fmt.Fprintf(&b, "%s%-8s %-15s %-10s %8s %8s  %-9s %s %s\n",
-					mark, key, truncBytes(g.Name, 15), g.Part, g.Elapsed, g.Left, memVal, cpuField, g.Node)
+					mark, key, trunc(g.Name, 15), g.Part, g.Elapsed, g.Left, memVal, cpuField, g.Node)
 			}
 		}
 	}
@@ -390,7 +406,7 @@ func renderDashboard(selected string, paused, watch bool) string {
 				}
 			}
 			fmt.Fprintf(&b, "%s%-8s %-18s %-9s %8s  %s\n",
-				mark, key, truncBytes(label, 18), g.Part, reqmem(g.Mem), reason)
+				mark, key, trunc(label, 18), g.Part, reqmem(g.Mem), reason)
 		}
 	}
 
@@ -419,7 +435,7 @@ func renderDashboard(selected string, paused, watch bool) string {
 				e.ExitCode = "?"
 			}
 			fmt.Fprintf(&b, "%s%-10s %-18s %s %-9s exit %s\n",
-				mark, e.ID, truncBytes(e.Name, 18), stateField, e.Elapsed, e.ExitCode)
+				mark, e.ID, trunc(e.Name, 18), stateField, e.Elapsed, e.ExitCode)
 		}
 		if failN > show {
 			fmt.Fprintf(&b, "  %s... %d more: slurm h%s\n", dim(""), failN-show, "")
@@ -435,7 +451,7 @@ func renderDashboard(selected string, paused, watch bool) string {
 	} else {
 		b.WriteString("\n" + dim(" slurm l  follow log   slurm w  watch   slurm h  history ") + "\n")
 	}
-	return b.String()
+	return b.String(), loadErr
 }
 
 func cmdKeys() {
@@ -445,5 +461,9 @@ func cmdKeys() {
 }
 
 func cmdDashboard() {
-	fmt.Print(renderDashboard("", false, false))
+	out, err := renderDashboard("", false, false)
+	fmt.Print(out)
+	if err != nil {
+		os.Exit(1)
+	}
 }

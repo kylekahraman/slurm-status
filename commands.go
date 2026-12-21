@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -16,7 +17,8 @@ import (
 func cmdQueue() {
 	fmt.Printf("%-20s %-16s %-9s %-9s %-10s %-10s %-5s %s\n",
 		"JOBID", "NAME", "STATE", "PARTITION", "ELAPSED", "LEFT", "MEM", "NODE/REASON")
-	out := runCmd(8*time.Second, "squeue", "--me", "-h", "-o", "%i|%j|%T|%M|%L|%m|%R|%P")
+	out, err := query(8*time.Second, "squeue", "--me", "-h", "-o", "%i|%j|%T|%M|%L|%m|%R|%P")
+	must(err)
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line == "" {
 			continue
@@ -30,13 +32,14 @@ func cmdQueue() {
 			left = "-"
 		}
 		fmt.Printf("%-20s %-16s %-9s %-9s %-10s %-10s %-5s %s\n",
-			truncBytes(id, 20), truncBytes(name, 16), state, part, elapsed, left, reqmem(mem), trimSpaceLine(detail))
+			trunc(id, 20), trunc(name, 16), state, part, elapsed, left, reqmem(mem), trimSpaceLine(detail))
 	}
 }
 
 func cmdHistory(n int) {
 	fmt.Printf("%-12s %-20s %-9s %-11s %-10s %s\n", "JOBID", "NAME", "PARTITION", "STATE", "ELAPSED", "END")
-	out := runCmd(8*time.Second, "sacct", "-S", "today", "-X", "-n", "-P", "--format=JobID,JobName%20,Partition,State,Elapsed,End")
+	out, err := query(8*time.Second, "sacct", "-S", "today", "-X", "-n", "-P", "--format=JobID,JobName%20,Partition,State,Elapsed,End")
+	must(err)
 	lines := []string{}
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if line != "" {
@@ -64,7 +67,7 @@ func cmdHistory(n int) {
 			end = end[:5]
 		}
 		fmt.Printf("%-12s %-20s %-9s %-11s %-10s %s\n",
-			truncBytes(id, 12), truncBytes(name, 20), truncBytes(part, 9), state, elapsed, end)
+			trunc(id, 12), trunc(name, 20), trunc(part, 9), state, elapsed, end)
 	}
 }
 
@@ -182,7 +185,7 @@ func whyOutput(id string) (string, error) {
 	fmt.Fprintf(&b, "%s  %s  %s  partition %s\n", id, name, state, part)
 	fmt.Fprintf(&b, "  reason   %s\n", reason)
 	if dep := depTarget(id); dep != "" {
-		depID := strings.SplitN(dep, "_", 2)[0]
+		depID := strings.TrimSuffix(dep, "_*")
 		dstate := firstNonEmptyLine(runCmd(5*time.Second, "squeue", "-h", "-j", depID, "-o", "%T"))
 		if dstate == "" {
 			dstate = firstNonEmptyLine(runCmd(5*time.Second, "sacct", "-j", depID, "-X", "-n", "-P", "--format=State"))
@@ -240,7 +243,7 @@ func ioOutput(id string) (string, error) {
 	fmt.Fprintf(&b, "%s  %s  %s  %s\n", id, name, state, node)
 	fmt.Fprintf(&b, "  elapsed  %s / %s\n", elapsed, limit)
 
-	ss := firstNonEmptyLine(runCmd(5*time.Second, "sstat", "-j", id+".batch", "-n", "-P", "--format=MaxRSS,AveCPU"))
+	ss := firstNonEmptyLine(runCmd(5*time.Second, "sstat", "-j", rawID(id)+".batch", "-n", "-P", "--format=MaxRSS,AveCPU"))
 	if ss != "" {
 		f := strings.Split(ss, "|")
 		rss := ""
@@ -262,8 +265,11 @@ func ioOutput(id string) (string, error) {
 		}
 	}
 	if state == "RUNNING" {
-		probe := `p=$(ps -u "$USER" -o pid=,rss= --sort=-rss | awk "NR==1{print \$1}"); [ -n "$p" ] && awk "/^rchar|^wchar|^syscr|^syscw/{printf \"%s=%s \", \$1, \$2}" /proc/$p/io`
-		out := runCmd(20*time.Second, "srun", "--jobid="+id, "--overlap", "--ntasks=1", "--cpus-per-task=1", "bash", "-c", probe)
+		// Largest process of this job only; other jobs may share the node.
+		probe := `pids=$(scontrol listpids "$SLURM_JOB_ID" | awk -v s="$SLURM_STEP_ID" 'NR>1 && $3!=s && $1>0 {print $1}' | paste -sd, -)
+p=$(ps -p "$pids" -o pid=,rss= --sort=-rss | awk 'NR==1 {print $1}')
+[ -n "$p" ] && awk '/^(rchar|wchar|syscr|syscw):/ {sub(":", "", $1); printf "%s=%s ", $1, $2}' "/proc/$p/io"`
+		out := runCmd(20*time.Second, "srun", "--jobid="+rawID(id), "--overlap", "--ntasks=1", "--cpus-per-task=1", "bash", "-c", probe)
 		line := firstNonEmptyLine(reverseLines(out))
 		var rchar, wchar, syscr, syscw int64
 		for _, kv := range strings.Fields(line) {
@@ -324,7 +330,19 @@ type sampleTask struct {
 	mem int64
 }
 
-func sampleSstat(ids []string) map[string]sampleTask {
+// taskNames maps raw job IDs to the IDs squeue shows, e.g. 198639 -> 198637_6.
+func taskNames(filter ...string) map[string]string {
+	names := map[string]string{}
+	args := append([]string{"-h", "-t", "R", "-o", "%A|%i"}, filter...)
+	for _, line := range strings.Split(runCmd(8*time.Second, "squeue", args...), "\n") {
+		if raw, shown, ok := strings.Cut(strings.TrimSpace(line), "|"); ok {
+			names[raw] = shown
+		}
+	}
+	return names
+}
+
+func sampleSstat(ids []string, names map[string]string) map[string]sampleTask {
 	res := map[string]sampleTask{}
 	for _, id := range ids {
 		out := runCmd(10*time.Second, "sstat", "-a", "-j", id, "-P", "-n", "--format=JobID,AveCPU,MaxRSS")
@@ -338,7 +356,12 @@ func sampleSstat(ids []string) map[string]sampleTask {
 			}
 			cpu := elapsedSec(f[1])
 			mem := memKib(f[2])
-			res[f[0]] = sampleTask{cpu: cpu, mem: mem}
+			jid := f[0]
+			raw, step, _ := strings.Cut(jid, ".")
+			if shown, ok := names[raw]; ok {
+				jid = shown + "." + step
+			}
+			res[jid] = sampleTask{cpu: cpu, mem: mem}
 		}
 	}
 	return res
@@ -351,7 +374,10 @@ func cmdPs(want string, interval int) error {
 		detail = true
 		idSet = []string{want}
 	} else {
-		out := runCmd(8*time.Second, "squeue", "--me", "-h", "-t", "R", "-o", "%i")
+		out, err := query(8*time.Second, "squeue", "--me", "-h", "-t", "R", "-o", "%i")
+		if err != nil {
+			return err
+		}
 		seen := map[string]bool{}
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			line = strings.TrimSpace(line)
@@ -369,9 +395,21 @@ func cmdPs(want string, interval int) error {
 			return errors.New("no running jobs")
 		}
 	}
-	s0 := sampleSstat(idSet)
+	filter := []string{"--me"}
+	if detail {
+		filter = []string{"-j", want}
+	}
+	names := taskNames(filter...)
+	s0 := sampleSstat(idSet, names)
 	time.Sleep(time.Duration(interval) * time.Second)
-	s1 := sampleSstat(idSet)
+	s1 := sampleSstat(idSet, names)
+	for jid, s := range s0 {
+		if later, ok := s1[jid]; ok {
+			s.mem = later.mem
+			s0[jid] = s
+		}
+	}
+	footer := dim(fmt.Sprintf("CORES is CPU-time growth over %ds. Slurm samples sstat every 30-60 s, so a shorter interval can read 0.00 for a busy task.", interval))
 
 	var b strings.Builder
 	if detail {
@@ -419,7 +457,8 @@ func cmdPs(want string, interval int) error {
 		sort.Slice(keys, func(i, j int) bool {
 			taskNum := func(s string) int {
 				if idx := strings.IndexByte(s, '_'); idx >= 0 {
-					n, _ := strconv.Atoi(s[idx+1:])
+					num, _, _ := strings.Cut(s[idx+1:], ".")
+					n, _ := strconv.Atoi(num)
 					return n
 				}
 				return 0
@@ -440,6 +479,7 @@ func cmdPs(want string, interval int) error {
 			}
 			fmt.Fprintf(&b, "  %-16s %10s %s %8s\n", jid, fmtSec(c0.cpu), colored, hbytes(c0.mem))
 		}
+		fmt.Fprintf(&b, "\n%s\n", footer)
 		fmt.Print(b.String())
 		return nil
 	}
@@ -486,10 +526,9 @@ func cmdPs(want string, interval int) error {
 			busyStr = red(busyStr)
 		}
 		fmt.Fprintf(&b, "  %-8s %-16s %-9s %6d %s %8s %8.1f\n",
-			id, truncBytes(name, 16), part, tasks, busyStr, peak, float64(total)/float64(interval))
+			id, trunc(name, 16), part, tasks, busyStr, peak, float64(total)/float64(interval))
 	}
-	fmt.Fprintf(&b, "\n%s\n",
-		dim(fmt.Sprintf("CORES is CPU-time growth over %ds. Slurm samples sstat every 30-60 s, so a shorter interval can read 0.00 for a busy task.", interval)))
+	fmt.Fprintf(&b, "\n%s\n", footer)
 	fmt.Print(b.String())
 	return nil
 }
@@ -515,10 +554,9 @@ func cmdEta(id string) error {
 	markerRe := regexp.MustCompile(`\[\s*([0-9]+)/([0-9]+)\]`)
 	imageRe := regexp.MustCompile(`Image ([0-9]+) done`)
 	chunkRe := regexp.MustCompile(`chunk ([0-9]+)-([0-9]+)`)
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
+	rd := bufio.NewReader(f)
+	for {
+		line, readErr := rd.ReadString('\n')
 		if ms := markerRe.FindAllStringSubmatch(line, -1); len(ms) > 0 {
 			m := ms[len(ms)-1]
 			cur, _ = strconv.Atoi(m[1])
@@ -534,6 +572,12 @@ func cmdEta(id string) error {
 		}
 		if m := imageRe.FindStringSubmatch(line); len(m) > 0 {
 			lastImg, _ = strconv.Atoi(m[1])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
 		}
 	}
 	if !foundMarker {

@@ -716,7 +716,7 @@ func (m *tui) rows() []row {
 	case m.screen == screenTasks:
 		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects, m.width - 2})
 	}
-	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, notes: m.notes, width: m.width - 2})
+	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, width: m.width - 2})
 	if len(rows) == 0 && m.filter != "" {
 		return []row{{text: "no job matches " + m.filter}}
 	}
@@ -845,11 +845,14 @@ func (m *tui) wrapped(lines []string, height int) []string {
 }
 
 func (m *tui) View() tea.View {
-	header, height := m.header(), m.bodyHeight()
+	header, height, note := m.header(), m.bodyHeight(), ""
 	lines := append([]string{}, header...)
 	if m.isList() {
 		rows := m.rows()
 		at := m.locate(rows)
+		if m.screen == screenJobs && at >= 0 {
+			note = m.notes[rows[at].id]
+		}
 		top := &m.top[m.screen]
 		if at >= 0 {
 			// Show the headings above the first job as well.
@@ -880,6 +883,10 @@ func (m *tui) View() tea.View {
 	}
 	for len(lines) < m.height-1 {
 		lines = append(lines, "")
+	}
+	// The line above the keys is free. The note goes there to keep the table whole.
+	if at := m.height - 2; note != "" && at >= 0 && lines[at] == "" {
+		lines[at] = dim("note: " + note)
 	}
 	lines = append(lines[:max(0, min(len(lines), m.height-1))], m.footer())
 	for i := range lines {

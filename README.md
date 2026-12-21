@@ -190,8 +190,8 @@ blocks, and values that a command produces, are not followed.
 | `slurm l --path <id>` | path of the log |
 | `slurm l --tail <n> [--grep <text>] <id or path>` | end of the log without repetitions and old progress bars |
 
-A note such as `slurm submit --comment="try lag 3" job.sh` appears below the job
-in `slurm w`, so you can see what an agent is doing.
+A note such as `slurm submit --comment="try lag 3" job.sh` appears above the key
+help in `slurm w` when the job is selected, so you can see what an agent is doing.
 
 `slurm wait` returns early when a job can never start, or when the first three
 tasks of an array all failed. `q`, `f`, `t` and `free` also take `--json`.

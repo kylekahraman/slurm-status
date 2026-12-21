@@ -42,31 +42,6 @@ func loadNotes(known map[string]string) map[string]string {
 	return found
 }
 
-// withNotes puts the note of a job below its row.
-func withNotes(body []row, notes map[string]string, width int) []row {
-	if len(notes) == 0 {
-		return body
-	}
-	var out []row
-	for i, r := range body {
-		out = append(out, r)
-		if r.id == "" && !r.part {
-			continue
-		}
-		if i+1 < len(body) && body[i+1].part {
-			continue // the error of the job goes on
-		}
-		at := i
-		for at > 0 && body[at].part {
-			at--
-		}
-		if note := notes[body[at].id]; note != "" && body[at].id != "" {
-			out = append(out, row{part: true, text: dim("         " + trunc(note, max(20, width-9)))})
-		}
-	}
-	return out
-}
-
 const briefEnded = 10
 
 // queueBrief is the queue and the last ended jobs for programs, with one line

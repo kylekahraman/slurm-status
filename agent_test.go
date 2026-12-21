@@ -408,9 +408,14 @@ func TestBriefQueueAndNotes(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, text)
 		}
 	}
-	rows := withNotes([]row{{text: "JOBID"}, {id: "100"}, {part: true, text: "more"}, {id: "200"}}, notes, 80)
-	if len(rows) != 5 || !strings.Contains(rows[3].text, "try lag 3") || !rows[3].part {
-		t.Errorf("rows: %+v", rows)
+	s := takeSnapshot(nil, "", false, true)
+	m := &tui{snap: s, notes: notes, width: 120, height: 30}
+	for id, want := range map[string]string{"100": "note: agent: try lag 3", "300": ""} {
+		m.sel[screenJobs].key = "run " + id
+		lines := strings.Split(m.View().Content, "\n")
+		if got := plainLine(lines[len(lines)-2]); got != want || strings.Count(strings.Join(lines, "\n"), "note: ") > 1 {
+			t.Errorf("note of %s: %q", id, got)
+		}
 	}
 }
 

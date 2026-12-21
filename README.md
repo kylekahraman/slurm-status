@@ -56,7 +56,7 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 ### Filesystem pressure
 
 The dashboard and `slurm w` show one `FS` line under the header. It reports free
-space and inode use for each GPFS mount and `$HOME`, plus local disk read/write
+space and inode use for `$HOME`, plus local disk read/write
 throughput from `/proc/diskstats`. The measurement is read-only: it writes no
 test files. GPFS traffic is network traffic and does not appear in the local
 disk rate.
@@ -126,7 +126,7 @@ Glob patterns are allowed. `slurm dirs` prints what is actually searched.
   shown job. For arrays the dashboard uses the first task; `slurm ps` shows all
   tasks.
 - `CORES IN USE` is derived from CPU time growth, not from a live CPU counter.
-- `FS` shows `df` usage and `df -i` inode use of GPFS mounts and `$HOME`, then
+- `FS` shows `df` usage and `df -i` inode use of `$HOME` and any `FS_PATHS`, then
   local disk throughput over 1 s. `io` is omitted when `/proc/diskstats` is
   unavailable.
 - `ETA` comes from `[n/N]` markers in the log. Without markers, `slurm eta` uses

@@ -124,8 +124,8 @@ array_done() {  # jobid -> number of COMPLETED tasks
         awk -F'|' -v b="$1" '$1 ~ "^" b "_[0-9]+$" && $2 ~ /^COMPLETED/ {n++} END {print n+0}'
 }
 
-progress() {  # done total -> "[####........] done/total"
-    local done=$1 total=$2 width=12 fill=0 i out=''
+progress() {  # done total -> "[####....] done/total"
+    local done=$1 total=$2 width=8 fill=0 i out=''
     ((total > 0)) && fill=$((done * width / total))
     for ((i = 0; i < width; i++)); do
         ((i < fill)) && out+='#' || out+='.'
@@ -219,7 +219,7 @@ cmd_dashboard() {
 
     if ((${#running[@]})); then
         printf '\n%sRUNNING%s\n' "$CD" "$C0"
-        printf '  %-8s %-16s %-9s %8s %8s  %-10s %-6s %s\n' JOBID NAME PARTITION ELAPSED LEFT MEM CPU DETAIL
+        printf '  %-8s %-15s %-10s %8s %8s  %-9s %-6s %s\n' JOBID NAME PARTITION ELAPSED LEFT MEM CPU DETAIL
         for key in "${running[@]}"; do
             left=${g_left[$key]}
             mem=$(reqmem "${g_mem[$key]}")
@@ -241,12 +241,12 @@ cmd_dashboard() {
                 bar=$(progress "$done_n" "${g_total[$key]}")
                 label=${g_name[$key]}
                 [[ -n ${g_range[$key]} ]] && label+="[${g_range[$key]%%%*}]"
-                printf '  %-8s %-16s %-9s %8s %8s  %-10s %s%-6s%s %s%s · %d running%s\n' \
-                    "$key" "${label:0:16}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
+                printf '  %-8s %-15s %-10s %8s %8s  %-9s %s%-6s%s %s%s · %d run%s\n' \
+                    "$key" "${label:0:15}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
                     "$c" "$cpu" "$C0" "$CG" "$bar" "${g_run[$key]}" "$C0"
             else
-                printf '  %-8s %-16s %-9s %8s %8s  %-10s %s%-6s%s %s\n' \
-                    "$key" "${g_name[$key]:0:16}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
+                printf '  %-8s %-15s %-10s %8s %8s  %-9s %s%-6s%s %s\n' \
+                    "$key" "${g_name[$key]:0:15}" "${g_part[$key]}" "${g_elapsed[$key]}" "$left" "$memval" \
                     "$c" "$cpu" "$C0" "${g_node[$key]}"
             fi
         done
@@ -472,9 +472,6 @@ fs_paths() {  # newline-separated paths whose filesystems are reported
             [[ -e $p ]] && printf '%s\n' "$p"
         done
         return 0
-    fi
-    if [[ -r /proc/mounts ]]; then
-        awk '$3 == "gpfs" && $2 != "/" { print $2 }' /proc/mounts
     fi
     [[ -d ${HOME:-} ]] && printf '%s\n' "$HOME"
 }

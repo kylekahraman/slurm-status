@@ -729,5 +729,7 @@ slurm io <id>      live memory, disk I/O, log growth
 slurm eta <id>     progress and ETA from [n/N] in the log
 slurm dirs         which log directories are searched
 slurm k <id>       cancel a job
+slurm run ...      sbatch that remembers the command: slurm run --array=1-9 job.sh
+slurm rerun <id>   run the failed tasks of such a job again
 `)
 }

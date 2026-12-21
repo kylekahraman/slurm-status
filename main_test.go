@@ -285,6 +285,69 @@ func TestPeakMemoryKeepsItsRequest(t *testing.T) {
 	}
 }
 
+func TestParseSbatch(t *testing.T) {
+	opts, rest := parseSbatch([]string{"-a", "1-3%2", "--mem=4G", "--time", "10", "--hold", "-pcpu", "job.sh", "--array=9", "x y"})
+	if len(opts) != 5 || opts[0].value != "1-3%2" || opts[4].value != "cpu" || strings.Join(rest, "|") != "job.sh|--array=9|x y" {
+		t.Errorf("options %+v, rest %q", opts, rest)
+	}
+}
+
+func TestRunAndRerun(t *testing.T) {
+	state, work := t.TempDir(), t.TempDir()
+	log := filepath.Join(t.TempDir(), "sbatch")
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("MINT_OUT", "/first run")
+	t.Setenv("MY_API_TOKEN", "hunter2")
+	fakeClient(t, "sbatch", `pwd > `+log+`; for a in "$@"; do echo "[$a]"; done >> `+log+`
+echo "$MINT_OUT,$ADDED_LATER,$MY_API_TOKEN" >> `+log+`; echo 700`)
+	fakeClient(t, "sacct", `printf '%s\n' '700_1|FAILED|x|1:0|x|p|1||4Gn|1|x|x|job' '700_2|COMPLETED|x|0:0|x|p|1||4Gn|1|x|x|job' '700_3|TIMEOUT|x|0:0|x|p|1||4Gn|1|x|x|job' '700_4|FAILED|x|0:0|x|p|1||4Gn|1|x|x|job' '700_5|CANCELLED|x|0:0|x|p|1||4Gn|1|x|x|job'`)
+	t.Chdir(work)
+	if err := cmdRun([]string{"--array=1-5%2", "-d", "afterok:5", "--mem", "4G", "job.sh", "--label", "a b"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(submissionPath("700"))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("saved file: %v, %v", info, err)
+	}
+	if data, _ := os.ReadFile(submissionPath("700")); strings.Contains(string(data), "hunter2") {
+		t.Error("a secret was saved")
+	}
+
+	t.Chdir(t.TempDir())
+	t.Setenv("MINT_OUT", "/something else")
+	t.Setenv("ADDED_LATER", "1")
+	p, err := planRerun("700")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "sbatch --mem 4G --array=1,3-4%2 job.sh --label 'a b'"; p.command() != want {
+		t.Errorf("got  %s\nwant %s", p.command(), want)
+	}
+	if _, err := p.run(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(log)
+	got := string(data)
+	if !strings.Contains(got, work) || !strings.Contains(got, "[a b]") || !strings.HasSuffix(got, "/first run,,hunter2\n") {
+		t.Errorf("rerun started with:\n%s", got)
+	}
+	if p, err := planRerun("700_5"); err != nil || !strings.Contains(p.command(), "--array=5%2") {
+		t.Errorf("a cancelled task asked for by name: %v, %v", p, err)
+	}
+	if _, err := planRerun("700_2"); err == nil {
+		t.Error("a completed task must not be rerun")
+	}
+	if _, err := planRerun("999"); err == nil || !strings.Contains(err.Error(), "slurm run") {
+		t.Errorf("unknown job: %v", err)
+	}
+}
+
+func TestCompactRange(t *testing.T) {
+	if got := compactRange([]int{7, 1, 2, 3, 3, 9, 10}); got != "1-3,7,9-10" {
+		t.Errorf("got %s", got)
+	}
+}
+
 func TestPlainLine(t *testing.T) {
 	for in, want := range map[string]string{
 		"10%\r50%\r":                "50%",

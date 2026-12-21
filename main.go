@@ -453,6 +453,10 @@ func rawID(id string) string {
 	return id
 }
 
+func allDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
 func taskOf(task, job string) bool {
 	return task == job || strings.HasPrefix(task, job+".") || strings.HasPrefix(task, job+"_")
 }
@@ -475,6 +479,11 @@ func must(err error) {
 }
 
 func main() {
+	// Before anything changes the environment, which the job inherits.
+	if len(os.Args) > 1 && os.Args[1] == "run" {
+		must(cmdRun(os.Args[2:]))
+		return
+	}
 	os.Setenv("SLURM_BITSTR_LEN", "0") // do not shorten array ranges with "..."
 	initColors(false)
 	args := os.Args[1:]
@@ -501,6 +510,8 @@ func main() {
 		cmdFailed()
 	case "l", "log", "logs":
 		must(cmdLog(argOr(args, 1, "")))
+	case "rerun":
+		must(cmdRerun(args[1:]))
 	case "c", "done", "completed":
 		cmdDone()
 	case "t", "tasks":

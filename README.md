@@ -32,6 +32,8 @@ REQ  10 tasks · 10 cpus · 120.0G RAM reserved
 | `slurm eta <id>` | progress and ETA from `[n/N]` in the log |
 | `slurm dirs` | which log directories are searched |
 | `slurm k <id>` | cancel a job |
+| `slurm run ...` | `sbatch` that remembers the command |
+| `slurm rerun <id>` | run the failed tasks of such a job again |
 
 ### `slurm ps`
 
@@ -72,6 +74,7 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 | `l` | follow the log; `up` scrolls back, `G` follows again |
 | `y`, `i` | `slurm why` or `slurm io` for the selected job |
 | `x` | cancel the job, array or task, after a `y` |
+| `R` | run the failed tasks again, after a `y`; needs `slurm run` |
 | `r`, `p` | refresh now, pause |
 | `esc`, `q` | back, quit |
 
@@ -91,6 +94,27 @@ highest `MaxRSS` against the request of that task.
 
 If Slurm stops answering, the last known queue stays on screen with the error
 in red.
+
+### Submit and rerun
+
+`slurm run` takes the same arguments as `sbatch` and prints the same answer:
+
+```bash
+slurm run --array=1-29%8 cluster/slurm/job.sh --freq-band alpha
+slurm rerun 198437        # only the tasks that failed
+slurm rerun 198437_11     # only this task
+```
+
+Slurm 20.11 keeps neither the command nor the environment of a job, so
+`slurm run` saves both, with the directory, in
+`~/.local/state/slurm-status/jobs`. Only you can read these files, and they are
+deleted after 30 days. Variables whose name looks like a secret are saved by
+name only; a rerun takes their value from the current shell.
+
+A rerun uses the script and code as they are now, so fix the error first. It
+leaves out `--dependency`, because the first run had already started. Jobs
+started with plain `sbatch` cannot be rerun. To cover them as well, add
+`alias sbatch='slurm run'` to `~/.bashrc`.
 
 ### Load on Slurm
 

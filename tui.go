@@ -39,7 +39,15 @@ type (
 		text string
 	}
 	reasonsMsg struct{ found, subjects map[string]string }
-	cancelMsg  struct {
+	planMsg    struct {
+		plan *rerunPlan
+		err  error
+	}
+	rerunMsg struct {
+		id  string
+		err error
+	}
+	cancelMsg struct {
 		id  string
 		err error
 	}
@@ -76,7 +84,8 @@ type tui struct {
 	readingLog bool
 	triedAt    time.Time // snapshot whose running tasks were searched
 
-	confirm string // job to cancel after y
+	confirm string     // job to cancel after y
+	plan    *rerunPlan // job to rerun after y
 	notice  string
 }
 
@@ -159,6 +168,17 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq == m.seq {
 			m.lines = strings.Split(strings.TrimRight(msg.text, "\n"), "\n")
 		}
+	case planMsg:
+		m.plan = msg.plan
+		if msg.err != nil {
+			m.notice = yellow(msg.err.Error())
+		}
+	case rerunMsg:
+		m.notice = green("submitted " + msg.id)
+		if msg.err != nil {
+			m.notice = red(msg.err.Error())
+		}
+		return m, m.refresh(true)
 	case cancelMsg:
 		m.notice = green("cancelled " + msg.id)
 		if msg.err != nil {
@@ -174,6 +194,18 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *tui) key(k string) tea.Cmd {
 	if k == "ctrl+c" {
 		return tea.Quit
+	}
+	if p := m.plan; p != nil {
+		m.plan = nil
+		if k != "y" && k != "Y" {
+			m.notice = "nothing submitted"
+			return nil
+		}
+		m.notice = "submitting..."
+		return func() tea.Msg {
+			id, err := p.run()
+			return rerunMsg{id, err}
+		}
 	}
 	if m.confirm != "" {
 		id := m.confirm
@@ -322,6 +354,12 @@ func (m *tui) keyList(k string) tea.Cmd {
 		return m.openText(id, "io", ioOutput)
 	case "y":
 		return m.openText(id, "why", whyOutput)
+	case "R":
+		m.notice = "looking up " + id + "..."
+		return func() tea.Msg {
+			p, err := planRerun(id)
+			return planMsg{p, err}
+		}
 	case "x":
 		if !m.queued(id) {
 			m.notice = id + " is not in the queue"
@@ -608,6 +646,8 @@ func (m *tui) footer() string {
 			}
 		}
 		return red("cancel "+what+"?") + "  y yes  any other key no"
+	case m.plan != nil:
+		return green("rerun "+m.plan.what+"?") + "  y yes  any other key no"
 	case m.typing:
 		return "filter: " + m.filter + "_" + dim("   enter keep  esc clear")
 	case m.notice != "":
@@ -619,9 +659,9 @@ func (m *tui) footer() string {
 	case m.screen == screenText:
 		return dim("esc back  up/down scroll")
 	case m.screen == screenTasks:
-		return dim("esc back  enter log  s slowest first  y why  i io  x cancel  r refresh  p pause")
+		return dim("esc back  enter log  s slowest first  y why  i io  x cancel  R rerun  r refresh  p pause")
 	}
-	return dim("enter open  l log  y why  i io  x cancel  tab section  space fold  / filter  r refresh  p pause  q quit")
+	return dim("enter open  l log  y why  i io  x cancel  R rerun failed  tab section  space fold  / filter  p pause  q quit")
 }
 
 func (m *tui) bodyHeight() int { return max(1, m.height-len(m.header())-2) }

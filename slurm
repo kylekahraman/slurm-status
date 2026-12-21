@@ -400,14 +400,19 @@ cmd_log() {
 }
 
 cmd_watch() {
-    local sec=${1:-5} key rc frame i nprev ncur paused=0 wait rows
+    local sec=${1:-5} key rc frame i nprev ncur paused=0 wait rows saved=''
     local sel_idx=0 sel_key='' b c f out found
     local -a prev=() cur=() jobs=()
     [[ $sec =~ ^[0-9]+$ ]] || die "usage: slurm w [seconds]"
     rows=$(tput lines 2>/dev/null || echo 24)
     [[ $rows =~ ^[0-9]+$ ]] || rows=24
     printf '\033[?25l'
-    trap 'printf "\033[?25h"' EXIT
+    if [ -t 0 ] && saved=$(stty -g 2>/dev/null); then
+        stty -echo -icanon min 1 time 0
+        trap "stty $saved 2>/dev/null; printf '\\033[?25h'" EXIT
+    else
+        trap 'printf "\033[?25h"' EXIT
+    fi
     trap 'exit 130' INT
     trap 'exit 143' TERM
     printf '\033[H\033[2J'

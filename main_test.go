@@ -143,6 +143,21 @@ func TestTUI(t *testing.T) {
 	}
 }
 
+func TestDoneRows(t *testing.T) {
+	s := &snapshot{
+		groups: []*jobGroup{{Key: "9"}},
+		acct: parseAcct(`7_1|COMPLETED|1|0:0|2026-01-01T10:00:00|p|arr
+7_2|COMPLETED|1|0:0|2026-01-01T12:00:00|p|arr
+7_3|FAILED|1|1:0|2026-01-01T12:00:00|p|arr
+8|COMPLETED|1|0:0|2026-01-01T13:00:00|p|single
+9_1|COMPLETED|1|0:0|2026-01-01T14:00:00|p|running`),
+	}
+	rows := doneRows(s)
+	if len(rows) != 2 || rows[0].id != "8" || rows[0].array || rows[1].id != "7" || !strings.Contains(rows[1].text, "2 tasks") {
+		t.Fatalf("got %+v", rows)
+	}
+}
+
 func TestPlainLine(t *testing.T) {
 	for in, want := range map[string]string{
 		"10%\r50%\r":                "50%",

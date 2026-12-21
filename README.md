@@ -69,6 +69,10 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 | `r`, `p` | refresh now, pause |
 | `esc`, `q` | back, quit |
 
+Below the queue it lists the failed and the successful jobs of the last 24
+hours, newest first. Successful tasks of an array share one line; `enter` opens
+them.
+
 If Slurm stops answering, the last known queue stays on screen with the error
 in red.
 

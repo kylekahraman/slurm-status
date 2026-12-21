@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -292,6 +293,58 @@ func bodyRows(s *snapshot, failLimit int) []row {
 			}
 			rows = append(rows, failRow(e))
 		}
+	}
+	if done := doneRows(s); failLimit == 0 && len(done) > 0 {
+		section(fmt.Sprintf("DONE, LAST 24 H (%d)", s.doneN), "")
+		rows = append(rows, done...)
+	}
+	return rows
+}
+
+// doneRows lists the successful jobs, newest first, with one row per array.
+// Arrays that are still in the queue already show their progress there.
+func doneRows(s *snapshot) []row {
+	type group struct {
+		last  acctEntry
+		count int
+		array bool
+	}
+	groups := map[string]*group{}
+	for _, e := range s.acct {
+		if e.State != "COMPLETED" {
+			continue
+		}
+		key, _, array := strings.Cut(e.ID, "_")
+		g := groups[key]
+		if g == nil {
+			g = &group{last: e, array: array}
+			groups[key] = g
+		}
+		g.count++
+		if e.End > g.last.End {
+			g.last = e
+		}
+	}
+	for _, g := range s.groups {
+		delete(groups, g.Key)
+	}
+	keys := make([]string, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := groups[keys[i]].last.End, groups[keys[j]].last.End
+		return a > b || a == b && keys[i] > keys[j]
+	})
+	var rows []row
+	for _, key := range keys {
+		g := groups[key]
+		tasks := ""
+		if g.array {
+			tasks = fmt.Sprintf("%d tasks", g.count)
+		}
+		rows = append(rows, row{id: key, array: g.array, text: fmt.Sprintf("%-11s %-18s %s %-10s %-9s %s",
+			key, trunc(g.last.Name, 18), green(fmt.Sprintf("%-10s", "COMPLETED")), g.last.Elapsed, tasks, endTime(g.last.End))})
 	}
 	return rows
 }

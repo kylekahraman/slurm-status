@@ -283,7 +283,11 @@ cmd_dashboard() {
     fi
 
     if [[ -n ${SLURM_WATCH:-} ]]; then
-        printf '\n%s q quit   r refresh %s\n' "$CD" "$C0"
+        if [[ ${SLURM_PAUSED:-0} == 1 ]]; then
+            printf '\n%s q quit   r refresh   p resume   %sPAUSED%s\n' "$CD" "$CY" "$C0"
+        else
+            printf '\n%s q quit   r refresh   p pause %s\n' "$CD" "$C0"
+        fi
     else
         printf '\n%s slurm l  follow log   slurm w  watch   slurm h  history %s\n' "$CD" "$C0"
     fi
@@ -344,7 +348,7 @@ cmd_log() {
 }
 
 cmd_watch() {
-    local sec=${1:-5} key rc frame i nprev ncur
+    local sec=${1:-5} key rc frame i nprev ncur paused=0 wait
     local -a prev=() cur=()
     [[ $sec =~ ^[0-9]+$ ]] || die "usage: slurm w [seconds]"
     printf '\033[?25l'
@@ -353,7 +357,11 @@ cmd_watch() {
     trap 'exit 143' TERM
     printf '\033[H\033[2J'
     while :; do
-        frame=$(SLURM_WATCH=1 "$SELF")
+        if ((paused)); then
+            frame=$(SLURM_PAUSED=1 SLURM_WATCH=1 "$SELF")
+        else
+            frame=$(SLURM_WATCH=1 "$SELF")
+        fi
         mapfile -t cur <<<"$frame"
         ncur=${#cur[@]}
         nprev=${#prev[@]}
@@ -370,13 +378,19 @@ cmd_watch() {
             continue
         fi
         while :; do
+            wait=$sec
+            ((paused)) && wait=3600
             key=''
-            IFS= read -rsn1 -t "$sec" key
+            IFS= read -rsn1 -t "$wait" key
             rc=$?
             if ((rc == 0)); then
                 case $key in
                     q | Q) return 0 ;;
                     r | R) break ;;
+                    p | P)
+                        paused=$((1 - paused))
+                        break
+                        ;;
                 esac
             else
                 break
@@ -566,9 +580,14 @@ elapsed_sec() {
 }
 
 job_usage() {  # jobid elapsed cpus -> "mem|used/requested cores", one sstat call
-    local id=$1 elapsed=$2 cpus=${3:-1} t rss sum=0 n=0 v m=0 mk='' es cpu='' mem=''
+    local id=$1 elapsed=$2 cpus=${3:-1} t rss out sum=0 n=0 v m=0 mk='' es cpu='' mem=''
     [[ $cpus =~ ^[0-9]+$ ]] && ((cpus > 0)) || cpus=1
     es=$(elapsed_sec "$elapsed")
+    out=$(sstat -j "${id}.batch" -n -P --format=AveCPU,MaxRSS 2>/dev/null)
+    if [[ -z $out && $id == *_* ]]; then
+        out=$(sstat -a -j "${id%%_*}" -n -P --format=JobID,AveCPU,MaxRSS 2>/dev/null |
+            awk -F'|' -v id="$id" '$1 == id || index($1, id ".") == 1 { print $2 "|" $3; exit }')
+    fi
     while IFS='|' read -r t rss; do
         [[ -n $t && $t != 0 ]] && {
             v=$(elapsed_sec "$t")
@@ -579,7 +598,7 @@ job_usage() {  # jobid elapsed cpus -> "mem|used/requested cores", one sstat cal
             mk=$(mem_kib "$rss")
             ((mk > m)) && m=$mk
         fi
-    done < <(sstat -j "${id}.batch" -n -P --format=AveCPU,MaxRSS 2>/dev/null)
+    done <<<"$out"
     ((m > 0)) && mem=$(hbytes "$m")
     if ((n > 0 && es > 0)); then
         cpu=$(awk -v s="$sum" -v n="$n" -v e="$es" -v c="$cpus" \

@@ -61,8 +61,8 @@ throughput from `/proc/diskstats`. The measurement is read-only: it writes no
 test files. GPFS traffic is network traffic and does not appear in the local
 disk rate.
 
-`slurm w` refreshes every 5 s by default and accepts `q` to quit and `r` to
-refresh now. Colors stay on in watch mode.
+`slurm w` refreshes every 5 s by default and accepts `q` to quit, `r` to
+refresh now, and `p` to pause or resume. Colors stay on in watch mode.
 
 Set `FS_PATHS` in the config to choose other paths (colon-separated):
 

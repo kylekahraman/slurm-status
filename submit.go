@@ -61,6 +61,7 @@ func (s *submission) save() error {
 	for _, f := range old {
 		if info, err := os.Stat(f); err == nil && time.Since(info.ModTime()) > keepSubmissions {
 			os.Remove(f)
+			os.RemoveAll(filepath.Dir(timelinePath(strings.TrimSuffix(filepath.Base(f), ".json"))))
 		}
 	}
 	return nil
@@ -175,7 +176,7 @@ var sbatchNotes io.Writer = os.Stderr
 // submit runs sbatch and returns the job ID.
 func submit(dir string, args, env []string) (string, error) {
 	cmd := exec.Command("sbatch", append([]string{"--parsable"}, args...)...)
-	cmd.Dir, cmd.Env = dir, env
+	cmd.Dir, cmd.Env = dir, watched(env)
 	var msg strings.Builder
 	cmd.Stderr = &msg
 	out, err := cmd.Output()

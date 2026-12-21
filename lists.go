@@ -28,6 +28,7 @@ type listOpts struct {
 	filter  string
 	reasons map[string]string // error lines by job ID
 	all     map[string]bool   // sections shown in full
+	notes   map[string]string // what jobs are for, by job ID
 	width   int               // of the screen, 0 to leave long errors on one line
 }
 
@@ -50,6 +51,7 @@ func jobRows(s *snapshot, o listOpts) []row {
 			rows = append(append(rows, row{text: dim(title)}), body...)
 			return
 		}
+		body = withNotes(body, o.notes, o.width)
 		mark := "▾ "
 		if o.folded[section] {
 			mark, body = "▸ ", nil

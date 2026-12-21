@@ -726,6 +726,7 @@ slurm l [id]       follow the log of a job or array task
 slurm w [sec]      live view with logs, array tasks and cancel (default 5 s)
 slurm why <id>     why a job is pending, or how it ended
 slurm ps [id] [s]  CPU cores in use and memory per task (default: all, 10 s)
+slurm eff [id]     CPU and memory that jobs really used, and what to change
 slurm io <id>      live memory, disk I/O, log growth
 slurm eta <id>     progress and ETA from [n/N] in the log
 slurm free         free nodes, and the limits of every partition
@@ -736,6 +737,7 @@ slurm run           without arguments: put a job together step by step
 slurm rerun <id>   run the failed tasks again; --mem=32G and the like change options
 slurm check ...    look for reasons why a job must fail: slurm check job.sh args
 slurm submit ...   slurm run, but only if slurm check finds no problem
+slurm guide        explain partitions, limits and workflow to an agent
 slurm wait <id>    block until jobs end, then say what failed and why
 slurm shell ...    shell on a compute node, with srun options: slurm shell --mem=16G
 slurm shell <id>   shell on the node of a running job

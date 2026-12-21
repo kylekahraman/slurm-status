@@ -95,6 +95,7 @@ func parseQueue(out string) []*jobGroup {
 			g.Tasks = append(g.Tasks, task{ID: id, Raw: f[9], Elapsed: f[2], Left: f[3], Node: f[7]})
 			continue
 		}
+		g.Reason = f[6]
 		n := 1
 		if strings.HasPrefix(sub, "[") {
 			g.Range, _, _ = strings.Cut(strings.Trim(sub, "[]"), "%")

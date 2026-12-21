@@ -219,7 +219,7 @@ func cmdTaskBrief(id string, asJSON bool) error {
 		return fmt.Errorf("%q is not a job ID", id)
 	}
 	s := takeSnapshot(nil, key, false, true)
-	items, _ := arrayTasks(s, key)
+	items, g := arrayTasks(s, key)
 	if len(items) == 0 {
 		return fmt.Errorf("Slurm knows no job %s", key)
 	}
@@ -245,12 +245,26 @@ func cmdTaskBrief(id string, asJSON bool) error {
 	if asJSON {
 		return printJSON(infos)
 	}
-	fmt.Printf("%s %s, %d tasks\n", key, items[0].Name, len(items))
+	total, waits := len(items), ""
+	if g != nil {
+		total = g.Total
+		if g.Pend > 0 {
+			waits = fmt.Sprintf("%d waiting: %s\n", g.Pend, g.Reason)
+		}
+	}
+	name := items[0].Name
+	if name == "" {
+		name = g.Name
+	}
+	fmt.Printf("%s %s, %s\n", key, name, plural(total, "task"))
+	if note := loadNotes(nil)[key]; note != "" {
+		fmt.Println("note: " + note)
+	}
 	if sum := taskSummary(s, key, subjects); sum != "" {
 		fmt.Println(sum)
 	}
 	for _, state := range order {
-		if state == "COMPLETED" {
+		if state == "COMPLETED" || state == "PENDING" {
 			continue
 		}
 		list := states[state]
@@ -260,10 +274,23 @@ func cmdTaskBrief(id string, asJSON bool) error {
 		}
 		fmt.Printf("%s: %s%s\n", strings.ToLower(state), strings.Join(list, ", "), more)
 	}
+	fmt.Print(waits)
+	if peak := peakOf(s.arrays[key]); peak.RSS > 0 {
+		fmt.Printf("memory at most %s of %s\n", hbytes(peak.RSS), peak.reqMem())
+	}
 	if causes := findCauses(s.arrays[key]); len(causes) > 0 {
 		fmt.Print(causeText(causes))
 	}
 	return nil
+}
+
+func peakOf(rows []acctEntry) (peak acctEntry) {
+	for _, e := range rows {
+		if e.RSS > peak.RSS {
+			peak = e
+		}
+	}
+	return
 }
 
 func printQueue() error {

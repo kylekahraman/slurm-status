@@ -507,6 +507,10 @@ func main() {
 		must(cmdShell(os.Args[2:]))
 		return
 	}
+	if len(os.Args) == 3 && os.Args[1] == "sample" { // started by a job, see watched
+		must(cmdSample(os.Args[2]))
+		return
+	}
 	os.Setenv("SLURM_BITSTR_LEN", "0") // do not shorten array ranges with "..."
 	initColors(false)
 	args := os.Args[1:]
@@ -518,8 +522,10 @@ func main() {
 	case "status", "dash":
 		cmdDashboard()
 	case "q", "queue":
-		if _, json, _ := options(args[1:]); json {
+		if _, json, brief := options(args[1:]); json {
 			must(printQueue())
+		} else if brief {
+			must(cmdQueueBrief())
 		} else {
 			cmdQueue()
 		}
@@ -547,7 +553,17 @@ func main() {
 			fmt.Println(path)
 			return
 		}
+		if argOr(args, 1, "") == "--tail" {
+			must(cmdLogText(args[1:]))
+			return
+		}
 		must(cmdLog(argOr(args, 1, "")))
+	case "eff", "e", "efficiency":
+		out, err := effOutput(args[1:]...)
+		must(err)
+		fmt.Print(out)
+	case "guide":
+		must(cmdGuide())
 	case "check":
 		must(cmdCheck(args[1:]))
 	case "wait":

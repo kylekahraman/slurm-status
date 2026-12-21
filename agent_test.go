@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -268,5 +270,164 @@ func TestReload(t *testing.T) {
 	m.restore()
 	if m.sel[0].key != "fail 1" || m.filter != "x" || !m.folded["DONE"] || os.Getenv(viewVar) != "" {
 		t.Errorf("view not restored: %+v", m.sel[0])
+	}
+}
+
+func TestGuide(t *testing.T) {
+	text := testCluster().guide(nodeArchs("NodeName=n1 Arch=ppc64le CPUTot=64\nNodeName=x1 Arch=x86_64\n"))
+	for _, want := range []string{"n[1-2]: ppc64le, 2 nodes, 56 CPUs free", "  small 6h 7.8G 256 default; 1 waiting", "  long 4d any memory 1; per person 24 CPUs", "up to 1024"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "other") {
+		t.Error("a closed partition must not be offered")
+	}
+}
+
+func TestEfficiency(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	var out strings.Builder
+	for i := range 6 { // 100 s of waiting, however long the work is
+		fmt.Fprintf(&out, "50_%d|%d|COMPLETED|00:%02d:40|00:%02d:00.500||1|1|16Gn|06:00:00|dec\n50_%d.batch|%d.batch|COMPLETED|00:05:40|04:00.500|4194304K|1|1|16Gn||batch\n", i, 900+i, i+4, i+3, i, 900+i)
+	}
+	out.WriteString("50_7|907|FAILED|01:00:00|00:00:00||1|1|16Gn|06:00:00|dec\n")
+	out.WriteString("60|60|COMPLETED|00:10:00|10:00.000||8|1|8Gn|00:20:00|serial\n60.batch|60.batch|COMPLETED|00:10:00|10:00.000|7900M|8|1|8Gn||batch\n")
+	fakeClient(t, "sacct", "cat <<'X'\n"+out.String()+"X")
+	fakeClient(t, "sstat", "true")
+	text, err := effOutput("50")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"6 completed tasks measured, 1 CPU each", "memory  4.0G used at most of 16.0G", "A task waits 1:40", "Most tasks wait 1:40 to 1:40", "--mem=5G is enough", "--time=00:20:00 is enough", "no timeline",
+		"No task kept more than 1.0 of its 8 CPUs busy. Ask for --cpus-per-task=1", "Memory is almost full"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+	if text, _ := effOutput(); strings.Index(text, "serial") > strings.Index(text, "dec") {
+		t.Errorf("the job that wastes most comes first:\n%s", text)
+	}
+}
+
+func TestTimeline(t *testing.T) {
+	var all []sample
+	for i := 1; i <= 100; i++ {
+		s := sample{T: float64(i), Prog: "python -m job"}
+		if i <= 40 {
+			s.Wait, s.Cpu = true, 0.05
+		} else {
+			s.Cpu = 1
+		}
+		if i == 10 {
+			s.Packs = []string{"numpy", "scipy"}
+		}
+		if i >= 41 && i%10 == 1 {
+			s.Log = fmt.Sprintf("fold %d done", i)
+		}
+		if i == 90 { // too short to matter
+			s.Wait, s.Cpu = true, 0
+		}
+		all = append(all, s)
+	}
+	p := phasesOf(all)
+	if len(p) != 2 || p[0].to != 40 || p[0].wait != 40 || p[1].to != 100 {
+		t.Fatalf("%d phases: %+v", len(p), p[0])
+	}
+	text := timelineText("7_1", all)
+	for _, want := range []string{"waited for files 0:41 of 1:40", "waits for files: python -m job, loads numpy, scipy", "computes: python -m job"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+}
+
+func TestWatchedJob(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	env := watched([]string{"A=1"})
+	path, ok := strings.CutPrefix(env[len(env)-1], "BASH_ENV=")
+	if !ok {
+		t.Fatal(env)
+	}
+	cmd := exec.Command("bash", "-c", "wait; echo \"$A ${BASH_ENV-gone}\"") // outside a job it does nothing
+	cmd.Env = append(env, "PATH="+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil || string(out) != "1 gone\n" {
+		t.Errorf("%s: %q %v", path, out, err)
+	}
+	own := filepath.Join(t.TempDir(), "own.sh")
+	os.WriteFile(own, []byte("A=own"), 0o600)
+	cmd = exec.Command("bash", "-c", "echo \"$A $BASH_ENV\"")
+	cmd.Env = append(watched([]string{"A=1", "BASH_ENV=" + own}), "PATH="+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil || string(out) != "own "+own+"\n" {
+		t.Errorf("the file of the user must still run: %q %v", out, err)
+	}
+	if got := watched([]string{"SLURM_TIMELINE=off"}); len(got) != 1 {
+		t.Errorf("must be off: %v", got)
+	}
+}
+
+func TestCheckKnowsHome(t *testing.T) {
+	v := &shellVars{vals: map[string]string{"HOME": "/me"}}
+	for in, want := range map[string]string{"~/a.py x": "/me/a.py", "\"~/a\"": "~/a", "a~/b": "a~/b", "~bob/x": "~bob/x"} {
+		word, _ := shellWord(in)
+		if got, ok := v.expand(word); !ok || got != want {
+			t.Errorf("%s: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestCheckFollowsHome(t *testing.T) {
+	home := t.TempDir()
+	os.WriteFile(filepath.Join(home, "a.py"), []byte("import os\n"), 0o600)
+	script := filepath.Join(home, "job.sh")
+	os.WriteFile(script, []byte("#!/bin/bash\ncd ~\npython3 ~/a.py\nsource ~/none.sh\n"), 0o600)
+	problems, _ := checkScript("/", script, nil, []string{"HOME=" + home, "PATH=" + os.Getenv("PATH")})
+	if len(problems) != 1 || !strings.Contains(problems[0], home+"/none.sh") {
+		t.Errorf("got %q", problems)
+	}
+}
+
+func TestBriefQueueAndNotes(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	fakeSlurm(t)
+	for id, args := range map[string][]string{"100": {"--comment=agent: try  lag 3", "job.sh"}, "402": {"--comment", "agent: long run", "job.sh"}, "200": {"job.sh", "--comment=not mine"}} {
+		if err := (&submission{ID: id, Args: args}).save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notes := loadNotes(nil)
+	if notes["100"] != "agent: try lag 3" || notes["200"] != "" {
+		t.Errorf("notes: %q", notes)
+	}
+	if again := loadNotes(notes); len(again) != 0 {
+		t.Errorf("known notes were read again: %v", again)
+	}
+	text := queueBrief(takeSnapshot(nil, "", false, true), notes)
+	for _, want := range []string{"100 glasser on gpu-m: 1 of 32 done, 1 failed, 2 running", "28 waiting (JobArrayTaskLimit); note: agent: try lag 3", "300 after on cpu-m: 1 waiting (Dependency on 100_*)", "402 new: timeout", "note: agent: long run"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+	rows := withNotes([]row{{text: "JOBID"}, {id: "100"}, {part: true, text: "more"}, {id: "200"}}, notes, 80)
+	if len(rows) != 5 || !strings.Contains(rows[3].text, "try lag 3") || !rows[3].part {
+		t.Errorf("rows: %+v", rows)
+	}
+}
+
+func TestLogText(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.out")
+	os.WriteFile(path, []byte("start\n10%\r50%\r100%\n\nwarn a\n  code\nwarn a\n  code\nwarn a\n  code\nx 1\nend\n"), 0o600)
+	got, err := logText(path, 50, "")
+	if want := "start\n100%\nwarn a\n  code\n  (the 2 lines above 3 times)\nx 1\nend\n"; err != nil || got != want {
+		t.Errorf("got %q %v", got, err)
+	}
+	if got, _ := logText(path, 50, "^x|nd$"); got != "x 1\nend\n" {
+		t.Errorf("grep: %q", got)
+	}
+	if got, _ := logText(path, 1, ""); got != "end\n" {
+		t.Errorf("tail: %q", got)
+	}
+	if _, err := logText(path, 1, "("); err == nil {
+		t.Error("a bad pattern must be an error")
 	}
 }

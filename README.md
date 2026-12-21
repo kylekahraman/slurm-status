@@ -28,6 +28,7 @@ REQ  10 tasks · 10 cpus · 120.0G RAM reserved
 | `slurm w [sec]` | live view with logs, array tasks and cancel (default 5 s) |
 | `slurm why <id>` | why a job is pending, or how it ended |
 | `slurm ps [id] [sec]` | CPUs in use per job, or per task for one job |
+| `slurm eff [id]` | how much of the reserved CPU and memory jobs really used, and what to change |
 | `slurm io <id>` | memory, disk I/O, log growth |
 | `slurm eta <id>` | progress and ETA from `[n/N]` in the log |
 | `slurm free` | free nodes, and the limits of every partition |
@@ -179,11 +180,18 @@ blocks, and values that a command produces, are not followed.
 
 | Command | Output |
 | --- | --- |
+| `slurm guide` | a prompt that explains the partitions, their rules and the workflow, from live Slurm data |
 | `slurm wait [-t sec] <id>...` | blocks until the jobs end, then states, causes and logs; exit status 1 if anything failed |
 | `slurm f --brief [id]...` | every failed task, grouped by error, with code line and log |
 | `slurm t --brief <id>` | counts, times, and the subjects of tasks that are not done |
+| `slurm q --brief` | queue and ended jobs, one line for each array, with memory, CPU use and notes |
+| `slurm eff [id]` | CPU and memory use with advice; without ID, the jobs of the last day by idle CPU time |
 | `slurm rerun <id> --plan` | what a rerun would submit, and its problems |
 | `slurm l --path <id>` | path of the log |
+| `slurm l --tail <n> [--grep <text>] <id or path>` | end of the log without repetitions and old progress bars |
+
+A note such as `slurm submit --comment="try lag 3" job.sh` appears below the job
+in `slurm w`, so you can see what an agent is doing.
 
 `slurm wait` returns early when a job can never start, or when the first three
 tasks of an array all failed. `q`, `f`, `t` and `free` also take `--json`.

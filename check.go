@@ -101,6 +101,8 @@ func shellWord(s string) (word, rest string) {
 			quote = c
 		case quote == 0 && (c == ' ' || c == '\t' || c == ';'):
 			return out.String(), s[i:]
+		case c == '~' && quote == 0 && out.Len() == 0 && (i+1 == len(s) || strings.IndexByte("/ \t;", s[i+1]) >= 0):
+			out.WriteString("${HOME}")
 		case c == '$' && quote == '\'':
 			out.WriteString("`") // literal text, which this reader does not follow
 		default:
@@ -146,6 +148,7 @@ func (v *shellVars) param(s string) (string, bool) {
 }
 
 var (
+	homeRe    = regexp.MustCompile(`(^|\s)~(/|\s|$)`)
 	assignRe  = regexp.MustCompile(`^(?:export\s+|readonly\s+|local\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
 	heredocRe = regexp.MustCompile(`<<-?\s*['"]?([A-Za-z_]\w*)['"]?`)
 	pythonRe  = regexp.MustCompile(`^python[0-9.]*$`)
@@ -217,7 +220,7 @@ func checkScript(dir, script string, args, env []string) (problems, notes []stri
 			set[m[1]] = true
 			continue
 		}
-		words, err := splitWords(line)
+		words, err := splitWords(homeRe.ReplaceAllString(line, "$1$${HOME}$2"))
 		if err != nil || len(words) == 0 {
 			continue
 		}

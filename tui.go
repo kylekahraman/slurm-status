@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"regexp"
@@ -44,6 +45,7 @@ type (
 	}
 	leftMsg    struct{ err error } // back from another program
 	reasonsMsg struct{ found, subjects map[string]string }
+	notesMsg   map[string]string
 	planMsg    struct {
 		plan     *rerunPlan
 		problems []string
@@ -105,6 +107,7 @@ type tui struct {
 	typing     bool              // the filter is being typed
 	reasons    map[string]string // errors from logs; ended jobs never change
 	subjects   map[string]string // by task ID
+	notes      map[string]string // by job ID
 	slowest    bool
 	readingLog bool
 	triedAt    time.Time // snapshot whose running tasks were searched
@@ -124,7 +127,7 @@ func openTUI(every time.Duration, build bool) error {
 		return fmt.Errorf("this view needs a terminal; use plain slurm in scripts")
 	}
 	sbatchNotes = io.Discard
-	m := &tui{program: thisProgram(), every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
+	m := &tui{program: thisProgram(), every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}, notes: map[string]string{}}
 	m.restore()
 	_, err := tea.NewProgram(m).Run()
 	if m.restart && err == nil {
@@ -161,7 +164,8 @@ func (m *tui) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		ended := endedNotice(m.snap, msg.s)
 		m.snap, m.loading = msg.s, false
 		m.gen++
-		cmds := []tea.Cmd{m.readReasons()}
+		known := maps.Clone(m.notes)
+		cmds := []tea.Cmd{m.readReasons(), func() tea.Msg { return notesMsg(loadNotes(known)) }}
 		if ended != "" {
 			m.notice = ended
 			cmds = append(cmds, tea.Raw("\a"))
@@ -181,6 +185,8 @@ func (m *tui) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 			m.subjects[id] = name
 		}
 		return m, m.readReasons()
+	case notesMsg:
+		maps.Copy(m.notes, msg)
 	case refreshMsg:
 		if cmd := m.maybeReload(); cmd != nil {
 			return m, cmd
@@ -467,6 +473,8 @@ func (m *tui) keyList(k string) tea.Cmd {
 		return m.openLog(id)
 	case "i":
 		return m.openText(id, "io", ioOutput)
+	case "u":
+		return m.openText(id, "used", func(id string) (string, error) { return effOutput(id) })
 	case "y":
 		return m.openText(id, "why", whyOutput)
 	case "R":
@@ -708,7 +716,7 @@ func (m *tui) rows() []row {
 	case m.screen == screenTasks:
 		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects, m.width - 2})
 	}
-	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, width: m.width - 2})
+	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, notes: m.notes, width: m.width - 2})
 	if len(rows) == 0 && m.filter != "" {
 		return []row{{text: "no job matches " + m.filter}}
 	}
@@ -895,6 +903,7 @@ const keyHelp = `JOBS
   l                log                       y          why it waits or failed
   i                memory and disk use now   x          cancel
   R                run failed tasks again    n          new job
+  u                CPU and memory used, and what to change
   f                free nodes and limits     S          shell on a compute node
 
 TASKS OF AN ARRAY

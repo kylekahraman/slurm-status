@@ -45,6 +45,7 @@ type taskOpts struct {
 	slowest  bool // sort by time instead of by state
 	reasons  map[string]string
 	subjects map[string]string
+	width    int // of the screen, 0 to leave long errors on one line
 }
 
 type taskItem struct {
@@ -116,6 +117,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 	if len(items) == 0 {
 		return append(rows, row{text: dim("loading...")})
 	}
+	above := ""
 	for _, it := range items {
 		subject := o.subjects[it.ID]
 		if subject == "" {
@@ -124,9 +126,17 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 		state := fmt.Sprintf("%-10s", trunc(it.State, 10))
 		took := fmt.Sprintf("%9s %s", fmtSec(it.secs), bar(it.secs, longest, 8))
 		detail := ""
+		var more []row
 		switch {
 		case it.rank == 0:
-			state, detail = red(state), fmt.Sprintf("%-9s  ", endTime(it.End))+red(reason(it.acctEntry, o.reasons))
+			state = red(state)
+			detail = fmt.Sprintf("%-9s  ", endTime(it.End))
+			if text := shortReason(it.acctEntry, o.reasons); text == above {
+				detail += dim("same error")
+			} else {
+				detail, more = wrapReason(detail, text, 48, o.width)
+				above = text
+			}
 		case it.live != nil && g != nil:
 			u, ok := s.usage[it.live.Raw]
 			state = green(state)
@@ -138,6 +148,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 		}
 		rows = append(rows, row{key: it.ID, id: it.ID, text: fmt.Sprintf("%-14s %-12s %s %s  %s",
 			trunc(it.ID, 14), trunc(subject, 12), state, took, detail)})
+		rows = append(rows, more...)
 	}
 	return rows
 }
@@ -203,7 +214,7 @@ func cmdTasks(id string) error {
 		}
 	}
 	history := append(append([]acctEntry{}, s.arrays[key]...), s.acct...)
-	o := taskOpts{slowest: true, subjects: loadSubjects(started, history), reasons: loadReasons(failed, history)}
+	o := taskOpts{width: screenWidth(), slowest: true, subjects: loadSubjects(started, history), reasons: loadReasons(failed, history)}
 	if line := taskSummary(s, key, o.subjects); line != "" {
 		fmt.Println(line)
 	}

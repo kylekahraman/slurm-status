@@ -36,6 +36,8 @@ REQ  10 tasks · 10 cpus · 120.0G RAM reserved
 | `slurm run ...` | `sbatch` that remembers the command |
 | `slurm run` | put a job together step by step |
 | `slurm rerun <id>` | run the failed tasks of such a job again |
+| `slurm check ...` | look for reasons why a job must fail |
+| `slurm wait <id>` | wait for jobs to end, then say what failed and why |
 | `slurm shell ...` | shell on a compute node; takes `srun` options such as `--mem=16G` |
 | `slurm shell <id>` | shell on the node of a running job |
 
@@ -103,6 +105,12 @@ wrote to it. Errors are red.
 | `o` | open the whole file in `less` |
 | `c` | copy the path, if the terminal allows it |
 
+Each section shows five jobs. `enter` or a click on `+ 3 more` shows the rest,
+and a filter searches all of them.
+
+If the binary is replaced while the view is open, the view restarts itself with
+the new version and keeps the selection, the folds and the filter.
+
 Below the queue it lists the failed and the successful jobs of the last 24
 hours, newest first, with one line per array. A failure shows the error from its
 log: the last exception, else the last line that sounds like one. Jobs with the
@@ -145,10 +153,40 @@ Slurm 20.11 keeps neither the command nor the environment of a job, so
 deleted after 30 days. Variables whose name looks like a secret are saved by
 name only; a rerun takes their value from the current shell.
 
-A rerun uses the script and code as they are now, so fix the error first. It
+A rerun uses the script and code as they are now, so fix the error first. Options
+such as `--mem=32G` or `--time=02:00:00` replace those of the first run. It
 leaves out `--dependency`, because the first run had already started. Jobs
 started with plain `sbatch` cannot be rerun. To cover them as well, add
 `alias sbatch='slurm run'` to `~/.bashrc`.
+
+### Check before submitting
+
+`slurm check` takes the arguments of `sbatch` and looks for reasons why the job
+must fail, without running it. `slurm submit` is `slurm run` with this check: it
+submits nothing if it finds a problem. The check covers:
+
+- bash syntax, and files that the script sources from the submit directory
+- the limits of the partition, as in the form
+- project modules and names that the Python code imports but that do not exist,
+  such as after an incomplete upload
+- packages missing from the Python environment that the script names
+
+It reads code with `checker.py` and imports nothing, so it takes about two
+seconds. It reports only what is certain. Imports inside functions or `try`
+blocks, and values that a command produces, are not followed.
+
+### For scripts and agents
+
+| Command | Output |
+| --- | --- |
+| `slurm wait [-t sec] <id>...` | blocks until the jobs end, then states, causes and logs; exit status 1 if anything failed |
+| `slurm f --brief [id]...` | every failed task, grouped by error, with code line and log |
+| `slurm t --brief <id>` | counts, times, and the subjects of tasks that are not done |
+| `slurm rerun <id> --plan` | what a rerun would submit, and its problems |
+| `slurm l --path <id>` | path of the log |
+
+`slurm wait` returns early when a job can never start, or when the first three
+tasks of an array all failed. `q`, `f`, `t` and `free` also take `--json`.
 
 ### Free nodes and limits
 

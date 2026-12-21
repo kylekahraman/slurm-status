@@ -230,8 +230,9 @@ type rerunPlan struct {
 }
 
 // planRerun prepares to repeat a job. For an array, only the failed tasks run
-// again; for the ID of a single task, only that one.
-func planRerun(id string) (*rerunPlan, error) {
+// again; for the ID of a single task, only that one. Options in extra replace
+// those of the first run.
+func planRerun(id string, extra ...string) (*rerunPlan, error) {
 	if id == "" {
 		return nil, errors.New("usage: slurm rerun <jobid>")
 	}
@@ -274,6 +275,7 @@ func planRerun(id string) (*rerunPlan, error) {
 	}
 
 	opts, rest := parseSbatch(old.Args)
+	changed, _ := parseSbatch(extra)
 	limit := ""
 	p := &rerunPlan{old: old, what: name}
 	for _, o := range opts {
@@ -283,11 +285,12 @@ func planRerun(id string) (*rerunPlan, error) {
 				limit = "%" + n
 			}
 		default:
-			if !startsOnce(o) {
+			if !startsOnce(o) && !replaced(o, changed) {
 				p.args = append(p.args, o.words...)
 			}
 		}
 	}
+	p.args = append(p.args, extra...)
 	if array {
 		spec := compactRange(tasks)
 		p.args = append(p.args, "--array="+spec+limit)
@@ -301,6 +304,24 @@ func planRerun(id string) (*rerunPlan, error) {
 		p.what += ", already rerun as " + old.RerunAs[n-1]
 	}
 	return p, nil
+}
+
+// replaced tells whether o is set anew. An option may have a short and a long
+// name.
+func replaced(o sbatchOption, by []sbatchOption) bool {
+	long := map[string]string{"t": "time", "c": "cpus-per-task", "p": "partition", "J": "job-name"}
+	name := func(o sbatchOption) string {
+		if n := long[o.name]; n != "" {
+			return n
+		}
+		return o.name
+	}
+	return slices.ContainsFunc(by, func(b sbatchOption) bool { return name(b) == name(o) })
+}
+
+func (p *rerunPlan) problems() []string {
+	problems, _ := checkJob(p.old.Dir, p.args, p.old.environ())
+	return problems
 }
 
 func (p *rerunPlan) command() string { return commandLine(p.args) }
@@ -320,13 +341,43 @@ func (p *rerunPlan) run() (string, error) {
 }
 
 func cmdRerun(args []string) error {
-	yes := slices.Contains(args, "-y")
-	args = slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == "-y" })
-	p, err := planRerun(argOr(args, 0, ""))
+	yes, show := false, false
+	id, expect := "", ""
+	var extra []string
+	for _, a := range args {
+		switch {
+		case a == "-y":
+			yes = true
+		case a == "--plan":
+			show = true
+		case strings.HasPrefix(a, "--expect="):
+			expect = strings.TrimPrefix(a, "--expect=")
+		case strings.HasPrefix(a, "--") && strings.Contains(a, "="):
+			extra = append(extra, a)
+		case id == "":
+			id = a
+		default:
+			return fmt.Errorf("cannot use %q; write options as --mem=16G", a)
+		}
+	}
+	p, err := planRerun(id, extra...)
 	if err != nil {
 		return err
 	}
+	if expect != "" && expect != p.command() {
+		return errors.New("nothing submitted, the plan has changed to: " + p.command())
+	}
+	problems := p.problems()
 	fmt.Printf("rerun %s\n  in   %s\n  with %s\n", p.what, p.old.Dir, p.command())
+	for _, text := range problems {
+		fmt.Println(red("problem: ") + text)
+	}
+	if show {
+		return nil
+	}
+	if yes && len(problems) > 0 {
+		return errors.New("nothing submitted, this job would fail")
+	}
 	if !yes {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
 			return errors.New("nothing submitted; add -y to submit without a question")
@@ -338,7 +389,7 @@ func cmdRerun(args []string) error {
 			return nil
 		}
 	}
-	id, err := p.run()
+	id, err = p.run()
 	if id != "" {
 		fmt.Println("Submitted batch job " + id)
 	}

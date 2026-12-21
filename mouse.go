@@ -43,6 +43,10 @@ func (m *tui) click(msg tea.Mouse) tea.Cmd {
 		m.fold(rows, at)
 		return nil
 	}
+	if section, ok := strings.CutPrefix(rows[at].key, "+"); ok {
+		m.showAll(section, at)
+		return nil
+	}
 	if m.locate(rows) == at {
 		return m.key("enter")
 	}

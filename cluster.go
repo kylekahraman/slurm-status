@@ -368,19 +368,35 @@ func (f *form) partition(c *cluster) *partition {
 	return nil
 }
 
-// checks compares the job with the rules of its partition. Slurm may accept a
-// job that breaks them and let it wait forever.
+// checks is what the form shows about the rules of the partition.
 func (f *form) checks(c *cluster) []string {
+	info, bad, notes := f.rules(c)
+	var lines []string
+	if info != "" {
+		lines = append(lines, dim(info))
+	}
+	for _, s := range bad {
+		lines = append(lines, red(s))
+	}
+	for _, s := range notes {
+		lines = append(lines, yellow(s))
+	}
+	return lines
+}
+
+// rules compares the job with the rules of its partition. Slurm may accept a
+// job that breaks them and let it wait forever.
+func (f *form) rules(c *cluster) (info string, problems, notes []string) {
 	name := f.setting("partition")
 	if strings.Contains(name, ",") {
-		return nil
+		return
 	}
 	p := f.partition(c)
 	if p == nil {
 		if name == "" {
-			return nil
+			return
 		}
-		return []string{red("there is no partition " + name)}
+		return "", []string{"there is no partition " + name}, nil
 	}
 	cpus, tasks := int64(1), 1
 	if n, err := strconv.ParseInt(f.setting("cpus-per-task"), 10, 64); err == nil && n > 0 {
@@ -394,12 +410,11 @@ func (f *form) checks(c *cluster) []string {
 	if p.memPerCPU > 0 {
 		perCPU = hbytes(p.memPerCPU)
 	}
-	info := fmt.Sprintf("%s: up to %s, %s memory per CPU, %d CPUs free now", p.name, longTime(p.maxSec), perCPU, p.freeCPUs())
+	info = fmt.Sprintf("%s: up to %s, %s memory per CPU, %d CPUs free now", p.name, longTime(p.maxSec), perCPU, p.freeCPUs())
 	if own := p.perPerson(); own != "" {
 		info += "; per person " + own
 	}
-	lines := []string{dim(info)}
-	bad := func(format string, a ...any) { lines = append(lines, red(fmt.Sprintf(format, a...))) }
+	bad := func(format string, a ...any) { problems = append(problems, fmt.Sprintf(format, a...)) }
 	if !p.up {
 		bad("%s is closed", p.name)
 	}
@@ -417,7 +432,7 @@ func (f *form) checks(c *cluster) []string {
 	need := memKib(mem)
 	if p.memPerCPU > 0 && need > p.memPerCPU*cpus {
 		cpus = (need + p.memPerCPU - 1) / p.memPerCPU
-		lines = append(lines, yellow(fmt.Sprintf("%s is over %s per CPU: ask for %d CPUs, or take a partition with more memory", mem, perCPU, cpus)))
+		notes = append(notes, fmt.Sprintf("%s is over %s per CPU: ask for %d CPUs, or take a partition with more memory", mem, perCPU, cpus))
 	}
 	fits := len(p.nodes) == 0
 	for _, n := range p.nodes {
@@ -444,7 +459,7 @@ func (f *form) checks(c *cluster) []string {
 			bad("array index %d is over the highest one, %d", n, c.maxIndex-1)
 		}
 	}
-	return lines
+	return info, problems, notes
 }
 
 // nextPartition steps through the partitions, starting from the current one.

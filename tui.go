@@ -45,8 +45,9 @@ type (
 	leftMsg    struct{ err error } // back from another program
 	reasonsMsg struct{ found, subjects map[string]string }
 	planMsg    struct {
-		plan *rerunPlan
-		err  error
+		plan     *rerunPlan
+		problems []string
+		err      error
 	}
 	submittedMsg struct {
 		id  string
@@ -90,12 +91,16 @@ type tui struct {
 	reload  func() tea.Msg // runs the text screen again
 	cluster *cluster
 
+	program program
+	restart bool
+
 	templates []template
 	form      *form
 	build     bool // start with the builder
 	mouseOff  bool
 
 	folded     map[string]bool
+	all        map[string]bool // sections shown in full
 	filter     string
 	typing     bool              // the filter is being typed
 	reasons    map[string]string // errors from logs; ended jobs never change
@@ -119,7 +124,12 @@ func openTUI(every time.Duration, build bool) error {
 		return fmt.Errorf("this view needs a terminal; use plain slurm in scripts")
 	}
 	sbatchNotes = io.Discard
-	_, err := tea.NewProgram(&tui{every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}).Run()
+	m := &tui{program: thisProgram(), every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
+	m.restore()
+	_, err := tea.NewProgram(m).Run()
+	if m.restart && err == nil {
+		return m.restartNow()
+	}
 	return err
 }
 
@@ -172,6 +182,9 @@ func (m *tui) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		}
 		return m, m.readReasons()
 	case refreshMsg:
+		if cmd := m.maybeReload(); cmd != nil {
+			return m, cmd
+		}
 		if msg.gen == m.gen && !m.paused {
 			return m, m.refresh(false)
 		}
@@ -201,7 +214,11 @@ func (m *tui) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 			m.notice = yellow(msg.err.Error())
 			break
 		}
-		m.ask = &question{"rerun " + msg.plan.what + "?", func() tea.Msg {
+		text := "rerun " + msg.plan.what + "?"
+		if len(msg.problems) > 0 {
+			text = red("It would fail again: "+msg.problems[0]+". ") + green("Still "+text)
+		}
+		m.ask = &question{text, func() tea.Msg {
 			id, err := msg.plan.run()
 			return submittedMsg{id, err}
 		}}
@@ -345,7 +362,7 @@ func (m *tui) keyList(k string) tea.Cmd {
 		for i := at + step; i >= 0 && i < len(rows) && count > 0; i += step {
 			// Titles are a stop only when their jobs are hidden.
 			section, title := strings.CutPrefix(rows[i].key, "#")
-			if rows[i].id != "" || title && m.folded[section] {
+			if rows[i].id != "" || title && m.folded[section] || strings.HasPrefix(rows[i].key, "+") {
 				at = i
 				count--
 			}
@@ -408,6 +425,10 @@ func (m *tui) keyList(k string) tea.Cmd {
 		}
 		return nil
 	}
+	if section, ok := strings.CutPrefix(rows[at].key, "+"); ok && (k == "enter" || k == "right" || k == "space") {
+		m.showAll(section, at)
+		return nil
+	}
 	if list == screenJobs && (k == "space" || k == "enter" && rows[at].id == "") {
 		m.fold(rows, at)
 		return nil
@@ -452,7 +473,10 @@ func (m *tui) keyList(k string) tea.Cmd {
 		m.notice = "looking up " + id + "..."
 		return func() tea.Msg {
 			p, err := planRerun(id)
-			return planMsg{p, err}
+			if err != nil {
+				return planMsg{err: err}
+			}
+			return planMsg{plan: p, problems: p.problems()}
 		}
 	case "x":
 		if !m.queued(id) {
@@ -472,6 +496,21 @@ func (m *tui) keyFilter(k string) {
 		m.typing, m.filter = false, ""
 	default:
 		m.filter = editText(m.filter, k)
+	}
+}
+
+// showAll shows the rest of a section, or hides it. The selection goes to the
+// first job that was hidden.
+func (m *tui) showAll(section string, at int) {
+	m.all[section] = !m.all[section]
+	if !m.all[section] {
+		return
+	}
+	for i, r := range m.rows() {
+		if i >= at && r.id != "" {
+			m.sel[screenJobs], m.pos[screenJobs] = r, i
+			return
+		}
 	}
 }
 
@@ -667,9 +706,9 @@ func (m *tui) rows() []row {
 	case m.snap == nil:
 		return []row{{text: dim("asking Slurm...")}}
 	case m.screen == screenTasks:
-		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects})
+		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects, m.width - 2})
 	}
-	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, filter: m.filter, reasons: m.reasons})
+	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, width: m.width - 2})
 	if len(rows) == 0 && m.filter != "" {
 		return []row{{text: "no job matches " + m.filter}}
 	}
@@ -852,7 +891,7 @@ const keyHelp = `JOBS
   up/down j k      move                      tab        next section
   g G              first, last               space      fold a section
   /                show only some jobs       p r        pause, refresh now
-  enter            tasks of an array, or the log
+  enter            tasks of an array, or the log; on "+ more", the other jobs
   l                log                       y          why it waits or failed
   i                memory and disk use now   x          cancel
   R                run failed tasks again    n          new job

@@ -122,7 +122,7 @@ func cmdFailed() {
 			logs = append(logs, j.last)
 		}
 	}
-	lines, _, _ := failedRows(s, listOpts{reasons: loadReasons(logs, rows)})
+	lines, _, _ := failedRows(s, listOpts{width: screenWidth(), reasons: loadReasons(logs, rows)})
 	if len(lines) == 0 {
 		fmt.Println("no failed jobs in the last 24 hours")
 	}
@@ -720,6 +720,7 @@ slurm q            queue, one line per job
 slurm h [n]        last jobs of the last 24 hours, one line per array (default 15)
 slurm c            completed jobs of the last 24 hours
 slurm f            failed jobs of the last 24 hours, with the error from the log
+slurm f <id>       every error of a job, with place, tasks and log
 slurm t <id>       time per task and subject of an array, slowest first
 slurm l [id]       follow the log of a job or array task
 slurm w [sec]      live view with logs, array tasks and cancel (default 5 s)
@@ -732,7 +733,10 @@ slurm dirs         which log directories are searched
 slurm k <id>       cancel a job
 slurm run ...      sbatch that remembers the command: slurm run --array=1-9 job.sh
 slurm run           without arguments: put a job together step by step
-slurm rerun <id>   run the failed tasks of such a job again
+slurm rerun <id>   run the failed tasks again; --mem=32G and the like change options
+slurm check ...    look for reasons why a job must fail: slurm check job.sh args
+slurm submit ...   slurm run, but only if slurm check finds no problem
+slurm wait <id>    block until jobs end, then say what failed and why
 slurm shell ...    shell on a compute node, with srun options: slurm shell --mem=16G
 slurm shell <id>   shell on the node of a running job
 `)

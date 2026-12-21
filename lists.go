@@ -2,10 +2,14 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
+	"golang.org/x/term"
 )
 
 // row is one line of a list. Rows with a key can be selected, rows with an id
@@ -13,6 +17,7 @@ import (
 type row struct {
 	text, key, id string
 	array         bool
+	part          bool // goes on with the row above
 }
 
 type listOpts struct {
@@ -22,6 +27,8 @@ type listOpts struct {
 	folded  map[string]bool
 	filter  string
 	reasons map[string]string // error lines by job ID
+	all     map[string]bool   // sections shown in full
+	width   int               // of the screen, 0 to leave long errors on one line
 }
 
 func (o listOpts) match(id, name string) bool {
@@ -46,6 +53,8 @@ func jobRows(s *snapshot, o listOpts) []row {
 		mark := "▾ "
 		if o.folded[section] {
 			mark, body = "▸ ", nil
+		} else if o.filter == "" {
+			body = shorten(section, body, o.all[section])
 		}
 		rows = append(append(rows, row{key: "#" + section, text: dim(mark + title)}), body...)
 	}
@@ -94,6 +103,29 @@ func jobRows(s *snapshot, o listOpts) []row {
 		add("DONE", fmt.Sprintf("DONE, LAST 24 H (%d)", len(done)), done)
 	}
 	return rows
+}
+
+const firstJobs = 5
+
+// shorten cuts a section after its first jobs and adds a row that shows the
+// rest, or hides it again.
+func shorten(section string, body []row, all bool) []row {
+	jobs, end := 0, len(body)
+	for i, r := range body {
+		if jobs == firstJobs && !r.part {
+			end = min(end, i)
+		}
+		if r.id != "" {
+			jobs++
+		}
+	}
+	if jobs <= firstJobs+1 { // the row for the rest would take as much room
+		return body
+	}
+	if all {
+		return append(slices.Clone(body), row{key: "+" + section, text: dim("- show less")})
+	}
+	return append(slices.Clone(body[:end]), row{key: "+" + section, text: yellow(fmt.Sprintf("+ %d more", jobs-firstJobs))})
 }
 
 func runningRow(g *jobGroup, bars bool) row {
@@ -237,7 +269,7 @@ func failedRows(s *snapshot, o listOpts) (rows []row, jobs, tasks int) {
 		}
 		jobs++
 		tasks += j.count
-		text := reason(j.last, o.reasons)
+		text := shortReason(j.last, o.reasons)
 		key := numberRe.ReplaceAllString(text, "N")
 		if known := o.reasons[j.last.ID]; needsLog(j.last) && (known == "" || strings.HasSuffix(known, noLog)) {
 			key = j.key // without a log the cause is open
@@ -254,19 +286,59 @@ func failedRows(s *snapshot, o listOpts) (rows []row, jobs, tasks int) {
 	for _, c := range causes {
 		shared := len(c.jobs) > 1
 		if shared {
-			rows = append(rows, row{text: red(c.reason) + dim(fmt.Sprintf("  (%d jobs, %d tasks)", len(c.jobs), c.tasks))})
+			head := fmt.Sprintf("%d jobs, %d tasks  ", len(c.jobs), c.tasks)
+			text, more := wrapReason(head, c.reason, 0, o.width)
+			rows = append(append(rows, row{text: text}), more...)
 		}
 		for _, j := range c.jobs {
-			text := fmt.Sprintf("%-8s %-18s %-10s %-9s", j.key, trunc(j.last.Name, 18), j.tasks(), endTime(j.last.End))
+			text := fmt.Sprintf("  %-8s %-18s %-10s %-9s", j.key, trunc(j.last.Name, 18), j.tasks(), endTime(j.last.End))
+			var more []row
 			if shared {
-				text = "  " + strings.TrimRight(text, " ")
+				text = strings.TrimRight(text, " ")
 			} else {
-				text += "  " + red(c.reason)
+				text, more = wrapReason(text+"  ", c.reason, 0, o.width)
 			}
-			rows = append(rows, row{key: "fail " + j.key, id: j.key, array: j.array, text: text})
+			rows = append(append(rows, row{key: "fail " + j.key, id: j.key, array: j.array, text: text}), more...)
 		}
 	}
 	return rows, jobs, tasks
+}
+
+// shortReason is reason with paths relative to the folder of the job.
+func shortReason(e acctEntry, known map[string]string) string {
+	text := reason(e, known)
+	if len(e.WorkDir) > 1 {
+		text = strings.ReplaceAll(text, e.WorkDir+"/", "")
+	}
+	return text
+}
+
+// wrapReason puts an error behind head and breaks it between words. The
+// further lines start below the error. left is the space used before head.
+func wrapReason(head, reason string, left, width int) (string, []row) {
+	at := left + ansi.StringWidth(head)
+	if width <= 0 || at+ansi.StringWidth(reason) <= width {
+		return head + red(reason), nil
+	}
+	room := width - at
+	if room < 24 { // too narrow for a column of its own
+		return head + red(ansi.Truncate(reason, max(0, room), "…")), nil
+	}
+	lines := strings.Split(ansi.Wrap(reason, room, ""), "\n")
+	var more []row
+	for _, l := range lines[1:] {
+		more = append(more, row{part: true, text: strings.Repeat(" ", at) + red(l)})
+	}
+	return head + red(lines[0]), more
+}
+
+// screenWidth is 0 when the output goes to a file or another program.
+func screenWidth() int {
+	w, _, err := term.GetSize(int(os.Stdout.Fd()))
+	if err != nil {
+		return 0
+	}
+	return w
 }
 
 // doneRows lists the successful jobs with one row per array. Arrays that are

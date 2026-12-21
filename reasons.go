@@ -59,26 +59,38 @@ var (
 // errorLine picks the line of a log that best explains a failure: the last
 // exception, else the last line that sounds like trouble, else the last line.
 func errorLine(lines []string) string {
-	trouble, last := "", ""
+	if i := errorIndex(lines); i >= 0 {
+		return cleanError(lines[i])
+	}
+	return ""
+}
+
+func cleanError(line string) string {
+	return programRe.ReplaceAllString(strings.TrimSpace(line), "$1: ")
+}
+
+// errorIndex is the line number for errorLine, or -1 for an empty log.
+func errorIndex(lines []string) int {
+	trouble, last := -1, -1
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
 		if exceptionRe.MatchString(line) {
-			return line
+			return i
 		}
-		if last == "" {
-			last = line
+		if last < 0 {
+			last = i
 		}
-		if trouble == "" && troubleRe.MatchString(line) {
-			trouble = line
+		if trouble < 0 && troubleRe.MatchString(line) {
+			trouble = i
 		}
 	}
-	if trouble == "" {
-		trouble = last
+	if trouble < 0 {
+		return last
 	}
-	return programRe.ReplaceAllString(trouble, "$1: ")
+	return trouble
 }
 
 // logFinder returns a function that finds the log of an ended or running task.

@@ -478,10 +478,29 @@ func must(err error) {
 	die("%s", err.Error())
 }
 
+// options takes --json and --brief out of the arguments.
+func options(args []string) (rest []string, json, brief bool) {
+	for _, a := range args {
+		switch a {
+		case "--json":
+			json = true
+		case "--brief":
+			brief = true
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return rest, json, brief
+}
+
 func main() {
 	// Before anything changes the environment, which the job inherits.
 	if len(os.Args) > 1 && os.Args[1] == "run" && (len(os.Args) > 2 || !term.IsTerminal(int(os.Stdin.Fd()))) {
 		must(cmdRun(os.Args[2:]))
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "submit" {
+		must(cmdSubmit(os.Args[2:]))
 		return
 	}
 	if len(os.Args) > 1 && (os.Args[1] == "shell" || os.Args[1] == "sh") {
@@ -499,7 +518,11 @@ func main() {
 	case "status", "dash":
 		cmdDashboard()
 	case "q", "queue":
-		cmdQueue()
+		if _, json, _ := options(args[1:]); json {
+			must(printQueue())
+		} else {
+			cmdQueue()
+		}
 	case "h", "hist", "history":
 		n := 15
 		if len(args) > 1 {
@@ -511,9 +534,33 @@ func main() {
 		}
 		cmdHistory(n)
 	case "f", "fail", "failed":
-		cmdFailed()
+		ids, json, brief := options(args[1:])
+		if len(ids) > 0 || json || brief {
+			must(cmdCauses(ids, json))
+		} else {
+			cmdFailed()
+		}
 	case "l", "log", "logs":
+		if argOr(args, 1, "") == "--path" {
+			path, err := cmdLogPath(argOr(args, 2, ""))
+			must(err)
+			fmt.Println(path)
+			return
+		}
 		must(cmdLog(argOr(args, 1, "")))
+	case "check":
+		must(cmdCheck(args[1:]))
+	case "wait":
+		limit := 24 * time.Hour
+		ids := args[1:]
+		if len(ids) > 1 && ids[0] == "-t" {
+			sec, err := strconv.Atoi(ids[1])
+			if err != nil || sec <= 0 {
+				die("usage: slurm wait [-t seconds] <jobid>...")
+			}
+			limit, ids = time.Duration(sec)*time.Second, ids[2:]
+		}
+		must(cmdWait(ids, limit))
 	case "run", "new":
 		must(openTUI(5*time.Second, true))
 	case "rerun":
@@ -521,7 +568,12 @@ func main() {
 	case "c", "done", "completed":
 		cmdDone()
 	case "t", "tasks":
-		must(cmdTasks(argOr(args, 1, "")))
+		ids, json, brief := options(args[1:])
+		if json || brief {
+			must(cmdTaskBrief(argOr(ids, 0, ""), json))
+		} else {
+			must(cmdTasks(argOr(ids, 0, "")))
+		}
 	case "w", "watch", "tui":
 		sec := 5
 		if len(args) > 1 {
@@ -552,6 +604,12 @@ func main() {
 		must(err)
 		fmt.Print(out)
 	case "free", "n", "nodes", "partitions", "limits":
+		if _, json, _ := options(args[1:]); json {
+			c, err := loadCluster()
+			must(err)
+			must(printJSON(c.data()))
+			return
+		}
 		out, err := freeOutput("")
 		must(err)
 		fmt.Print(out)

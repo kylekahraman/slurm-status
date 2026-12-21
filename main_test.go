@@ -99,7 +99,7 @@ func TestSnapshot(t *testing.T) {
 
 func TestTUI(t *testing.T) {
 	fakeSlurm(t)
-	m := &tui{every: time.Hour, width: 80, height: 12, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
+	m := &tui{every: time.Hour, width: 80, height: 12, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
 	var run func(tea.Cmd)
 	run = func(cmd tea.Cmd) {
 		if cmd == nil {
@@ -120,7 +120,7 @@ func TestTUI(t *testing.T) {
 		t.Fatalf("first job is not selected:\n%s", view())
 	}
 	run(m.key("G"))
-	if !strings.Contains(view(), "> 401 ") || strings.Count(view(), "\n") != 11 {
+	if !strings.Contains(view(), ">   401 ") || strings.Count(view(), "\n") != 11 {
 		t.Fatalf("the last failure must scroll into view:\n%s", view())
 	}
 	run(m.key("x"))
@@ -383,7 +383,7 @@ func TestBuilder(t *testing.T) {
 	os.WriteFile(filepath.Join(work, "helper.sh"), []byte("#!/bin/bash\necho\n"), 0o644)
 	t.Chdir(work)
 
-	m := &tui{every: time.Hour, width: 100, height: 24, build: true, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
+	m := &tui{every: time.Hour, width: 100, height: 24, build: true, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
 	var run func(tea.Cmd)
 	run = func(cmd tea.Cmd) {
 		if cmd == nil {
@@ -445,7 +445,7 @@ func TestBuilder(t *testing.T) {
 
 func TestMouse(t *testing.T) {
 	fakeSlurm(t)
-	m := &tui{every: time.Hour, width: 120, height: 30, folded: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
+	m := &tui{every: time.Hour, width: 120, height: 30, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}}
 	m.snap = takeSnapshot(nil, "", false, true)
 	at := func(text string) tea.Mouse {
 		for y, line := range strings.Split(m.View().Content, "\n") {

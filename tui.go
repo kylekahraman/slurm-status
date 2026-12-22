@@ -463,6 +463,18 @@ func (m *tui) keyList(k string) tea.Cmd {
 			m.sel[list], m.pos[list] = rows[at], at
 		}
 	}
+	if (k == "left" || k == "right") && (list == screenJobs || list == screenTasks) && at >= 0 {
+		if section, ok := strings.CutPrefix(rows[at].key, "#"); ok {
+			folded := m.folded[section]
+			if list == screenTasks {
+				folded = m.taskFolded[section]
+			}
+			if folded == (k == "right") {
+				m.fold(rows, at)
+			}
+			return nil
+		}
+	}
 	switch k {
 	case "q", "esc", "left", "h", "backspace":
 		if list != screenJobs {

@@ -247,6 +247,7 @@ const helpKeys = `MOVE
   g G            first, last
   tab            next section
   space          fold a section, it stays folded
+  left, right    on a title: close or open it
   /              show only some jobs
 
 JOB

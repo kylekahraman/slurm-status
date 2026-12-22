@@ -165,6 +165,15 @@ func TestTUI(t *testing.T) {
 	if !strings.Contains(view(), "> ▸ QUEUED (1)") || strings.Contains(view(), "after 100") {
 		t.Errorf("space must fold the section:\n%s", view())
 	}
+	for _, c := range []struct {
+		key    string
+		folded bool
+	}{{"left", true}, {"right", false}, {"right", false}, {"left", true}} {
+		run(m.key(c.key))
+		if m.folded["QUEUED"] != c.folded || m.screen != screenJobs {
+			t.Errorf("%s on a title: folded %v, want %v", c.key, m.folded["QUEUED"], c.folded)
+		}
+	}
 	run(m.key("x"))
 	if m.confirm != "" {
 		t.Error("a section title must not be offered for cancelling")

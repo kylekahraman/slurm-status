@@ -82,6 +82,7 @@ running arrays, and failed of all that ended for failed ones.
 | up/down or `j`/`k`, `g`/`G` | move, jump to the first or last job |
 | `tab`, `shift+tab` | next or previous section |
 | `space` | fold the section, or open it again |
+| left/right on a section title | close or open the section |
 | `J`, `K` | scroll the panel; so does the wheel over it |
 | `<`, `>`, `=` | make the list smaller, larger, or normal; or drag the line |
 | `/` | show only jobs whose name or ID contains a text; `esc` clears it |

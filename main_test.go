@@ -690,6 +690,19 @@ func TestColumnsStayInLine(t *testing.T) {
 	}
 }
 
+func TestShortCPUKeepsTheLastColumn(t *testing.T) {
+	g := func(cpus int, cores float64) *jobGroup {
+		return &jobGroup{Key: "1", Mem: "4G", Cpus: cpus, Run: 1, Total: 1, Sampled: 1, Tasks: []task{{ID: "1", Node: "node01"}}, Usage: usage{RSS: 1, Cores: cores}}
+	}
+	rows := jobRows(&snapshot{groups: []*jobGroup{g(16, 13.4), g(1, 1)}}, listOpts{})
+	want := strings.Index(rows[1].text, "WHERE")
+	for _, r := range rows[2:] {
+		if strings.Index(r.text, "node01") != want {
+			t.Errorf("not in line:\n%s\n%s", rows[1].text, r.text)
+		}
+	}
+}
+
 func TestPanel(t *testing.T) {
 	fakeSlurm(t)
 	dir := t.TempDir()

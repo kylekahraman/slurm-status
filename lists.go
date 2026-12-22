@@ -180,9 +180,10 @@ func runningRow(g *jobGroup, o listOpts) row {
 			where = red(fmt.Sprintf("%d failed", g.Failed)) + ", " + where
 		}
 	}
-	text := o.columns(g.Key, g.Name, tasks, t.Elapsed, t.Left, memField(g.Usage.RSS, g.Mem, 11)+" "+memBar+cpuField(g.Usage, g.Sampled > 0, g.Cpus))
+	use := memField(g.Usage.RSS, g.Mem, 11) + " " + memBar + cpuField(g.Usage, g.Sampled > 0, g.Cpus)
+	text := o.columns(g.Key, g.Name, tasks, t.Elapsed, t.Left, use)
 	if o.width == 0 || o.width >= 90 {
-		text += " " + where
+		text += strings.Repeat(" ", 1+len(use)-len(strings.TrimRight(use, " "))) + where // columns cuts the end
 	}
 	if o.width == 0 || ansi.StringWidth(text)+2+len(g.Part) <= o.width {
 		text += "  " + dim(g.Part)

@@ -179,7 +179,7 @@ func runningRow(g *jobGroup, o listOpts) row {
 	if o.bars {
 		memBar = level(g.Usage.RSS, memKib(g.Mem), usedShare(g.Usage.RSS, memKib(g.Mem))) + " "
 	}
-	tasks, where := "", t.Node
+	tasks, where := "", shortNode(t.Node)
 	if g.Total > 1 {
 		tasks = fmt.Sprintf("%d/%d", g.Done, g.Total)
 		where = fmt.Sprintf("%d running", g.Run)
@@ -482,17 +482,17 @@ func memText(rss, req int64, width int) string {
 	return level(rss, req, share(rss, req, width)+"  "+shortMem(rss)+" used of "+shortMem(req))
 }
 
-// bar draws a part of a whole as a line: heavy for the part, light for the
-// rest. Unlike blocks, bars in lines below each other stay apart.
+// bar draws a part of a whole half a line high, so that bars in
+// lines below each other stay apart.
 func bar(part, whole int64, width int) string {
 	if whole <= 0 {
-		return strings.Repeat("─", width)
+		return strings.Repeat("▁", width)
 	}
 	n := int((min(max(0, part), whole)*int64(width) + whole/2) / whole)
 	if n == 0 && part > 0 {
 		n = 1
 	}
-	return strings.Repeat("━", n) + strings.Repeat("─", width-n)
+	return strings.Repeat("▄", n) + strings.Repeat("▁", width-n)
 }
 
 // level colours a text by how close a value is to its limit.

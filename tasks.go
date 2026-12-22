@@ -194,7 +194,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 		case it.live != nil && g != nil:
 			u, ok := s.usage[it.live.Raw]
 			mem = memField(u.RSS, g.Mem, 11) + " " + level(u.RSS, memKib(g.Mem), usedShare(u.RSS, memKib(g.Mem)))
-			at, rest = strings.TrimSpace(ansi.Strip(cpuField(u, ok, g.Cpus))), it.live.Node
+			at, rest = strings.TrimSpace(ansi.Strip(cpuField(u, ok, g.Cpus))), shortNode(it.live.Node)
 			if left := leftSec(it.live.Left); left < 1<<62 && it.secs+left > 0 && it.secs*100/(it.secs+left) >= 75 {
 				rest += "  " + level(it.secs, it.secs+left, it.live.Left+" until the time limit")
 			}
@@ -389,7 +389,7 @@ func (m *tui) overview(width int) []string {
 	if len(nodes) > 0 {
 		names := slices.Sorted(maps.Keys(nodes))
 		for i, n := range names {
-			names[i] = fmt.Sprintf("%s: %d", n, nodes[n])
+			names[i] = fmt.Sprintf("%s: %d", shortNode(n), nodes[n])
 		}
 		add("nodes", strings.Join(names, "  "))
 	}

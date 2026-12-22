@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -152,17 +154,14 @@ type form struct {
 func newForm(t template) *form {
 	f := &form{from: t, fields: []field{
 		{label: "Array", long: "array", short: "a", hint: "such as 1-29 or 1-29%8"},
-		{label: "Memory", long: "mem", short: "", hint: "such as 12G"},
-		{label: "Time", long: "time", short: "t", hint: "such as 02:00:00"},
-		{label: "CPUs", long: "cpus-per-task", short: "c"},
+		{label: "Memory", long: "mem", short: "", hint: "left/right to change"},
+		{label: "Time", long: "time", short: "t", hint: "left/right to change"},
+		{label: "CPUs", long: "cpus-per-task", short: "c", hint: "left/right to change"},
 		{label: "Partition", long: "partition", short: "p", hint: "left/right to choose"},
 		{label: "Job name", long: "job-name", short: "J"},
 		{label: "Arguments", hint: "for the script itself"},
 	}}
-	path := t.script
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(t.dir, path)
-	}
+	path := t.path()
 	set := func(o sbatchOption, put func(*field)) bool {
 		for i := range f.fields {
 			if x := &f.fields[i]; x.long != "" && (o.name == x.long || o.name == x.short) {
@@ -349,13 +348,57 @@ func (m *tui) keyForm(k string) tea.Cmd {
 				step = -1
 			}
 			x.value = f.nextPartition(m.cluster, step)
+			return nil
 		}
+		x.step(k == "right")
 	case "ctrl+u":
 		x.value = ""
 	default:
 		x.value = editText(x.value, k)
 	}
 	return nil
+}
+
+// usual are the values that left and right step through.
+var usual = map[string][]string{
+	"mem":           {"1G", "2G", "4G", "8G", "12G", "16G", "24G", "32G", "48G", "64G", "96G", "128G"},
+	"time":          {"00:10:00", "00:30:00", "01:00:00", "02:00:00", "04:00:00", "06:00:00", "12:00:00", "24:00:00"},
+	"cpus-per-task": {"1", "2", "4", "8", "16", "32"},
+}
+
+// step goes to the next usual value above or below the current one.
+func (x *field) step(up bool) {
+	size := func(v string) int64 {
+		switch x.long {
+		case "time":
+			sec, _ := limitSec(v)
+			return sec
+		case "mem":
+			if allDigits(v) {
+				v += "M"
+			}
+			return memKib(v)
+		}
+		n, _ := strconv.ParseInt(v, 10, 64)
+		return n
+	}
+	now := size(cmp.Or(strings.TrimSpace(x.value), x.fromScript))
+	list := usual[x.long]
+	if up {
+		for _, v := range list {
+			if size(v) > now {
+				x.value = v
+				return
+			}
+		}
+		return
+	}
+	for _, v := range slices.Backward(list) {
+		if size(v) < now {
+			x.value = v
+			return
+		}
+	}
 }
 
 // editText applies a key to a line of text.

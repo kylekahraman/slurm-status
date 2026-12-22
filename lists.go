@@ -23,7 +23,7 @@ type row struct {
 type listOpts struct {
 	limit   int  // failures to show, 0 for all
 	live    bool // sections can be folded, and successful jobs are listed
-	bars    bool
+	bars    bool // room for the share of the memory
 	folded  map[string]bool
 	filter  string
 	reasons map[string]string // error lines by job ID
@@ -52,7 +52,7 @@ func jobRows(s *snapshot, o listOpts) []row {
 	type part struct {
 		key, title, head string
 		body             []row
-		jobs, show       int
+		jobs, show       int // jobs may be more than rows: see failedTable
 	}
 	var parts []*part
 	add := func(key, title, head string, body []row) {
@@ -72,22 +72,22 @@ func jobRows(s *snapshot, o listOpts) []row {
 			queued = append(queued, queuedRow(g, o))
 		}
 	}
-	mem := fmt.Sprintf("%-11s ", "MEM")
-	if o.bars {
-		mem += strings.Repeat(" ", 6)
-	}
-	mem += "CPU"
+	mem := o.memHead() + " CPU"
 	if o.width == 0 || o.width >= 90 {
 		mem += "     WHERE"
 	}
 	add("RUNNING", fmt.Sprintf("RUNNING (%d)", len(running)), o.columns("JOBID", "NAME", "TASKS", "ELAPSED", "LEFT", mem), running)
 	add("QUEUED", fmt.Sprintf("QUEUED (%d)", len(queued)), o.columns("JOBID", "NAME", "TASKS", "MEM", "PARTITION", "WAITING"), queued)
-	failed, tasks := failedTable(s, o)
-	title := fmt.Sprintf("FAILED, LAST 24 H (%d)", len(failed))
-	if tasks > len(failed) {
-		title = fmt.Sprintf("FAILED, LAST 24 H (%d jobs, %d tasks)", len(failed), tasks)
+	short := o.live && o.filter == "" && !o.all["FAILED"]
+	failed, jobs, tasks := failedTable(s, o, short)
+	title := fmt.Sprintf("FAILED, LAST 24 H (%d)", jobs)
+	if tasks > jobs {
+		title = fmt.Sprintf("FAILED, LAST 24 H (%d jobs, %d tasks)", jobs, tasks)
 	}
 	add("FAILED", title, o.columns("JOBID", "NAME", "TASKS", "ENDED", "ERROR", ""), failed)
+	if len(failed) > 0 {
+		parts[len(parts)-1].jobs = jobs
+	}
 	if o.live {
 		done := doneRows(s, o)
 		add("DONE", fmt.Sprintf("DONE, LAST 24 H (%d)", len(done)), o.doneHead(), done)
@@ -98,10 +98,13 @@ func jobRows(s *snapshot, o listOpts) []row {
 	room := o.height
 	for _, p := range parts {
 		if p.key == "FAILED" && o.limit > 0 {
-			p.show = min(p.jobs, o.limit)
+			p.show = min(len(p.body), o.limit)
 		}
 		if o.live && o.filter == "" && !o.all[p.key] {
-			p.show = min(p.jobs, firstJobs)
+			p.show = min(len(p.body), firstJobs)
+			if p.key == "FAILED" {
+				p.show = min(len(p.body), firstFailed)
+			}
 		}
 		room -= 2 // the title and an empty line
 		if !o.folded[p.key] {
@@ -111,16 +114,20 @@ func jobRows(s *snapshot, o listOpts) []row {
 			}
 		}
 	}
-	for given := true; o.live && given && room >= 0; {
-		given = false
-		for _, p := range parts {
-			if room >= 0 && p.show < p.jobs && !o.folded[p.key] {
-				p.show++
-				room--
-				given = true
+	grow := func(failed bool) {
+		for given := true; o.live && given && room >= 0; {
+			given = false
+			for _, p := range parts {
+				if room >= 0 && p.show < len(p.body) && !o.folded[p.key] && (p.key == "FAILED") == failed {
+					p.show++
+					room--
+					given = true
+				}
 			}
 		}
 	}
+	grow(false)
+	grow(true) // failures only get what nobody else needs
 
 	var rows []row
 	for _, p := range parts {
@@ -143,20 +150,23 @@ func jobRows(s *snapshot, o listOpts) []row {
 		if o.folded[p.key] {
 			continue
 		}
-		if p.jobs == p.show+1 {
+		if p.jobs == p.show+1 && p.show < len(p.body) {
 			p.show++ // the row for the rest would take as much room
 		}
 		rows = append(append(rows, head), p.body[:p.show]...)
 		if p.show < p.jobs {
 			rows = append(rows, row{key: "+" + p.key, text: yellow(fmt.Sprintf("+ %d more", p.jobs-p.show))})
-		} else if o.all[p.key] && p.jobs > firstJobs+1 {
+		} else if o.all[p.key] && p.jobs > firstFailed {
 			rows = append(rows, row{key: "+" + p.key, text: dim("- show less")})
 		}
 	}
 	return rows
 }
 
-const firstJobs = 5
+const (
+	firstJobs   = 5
+	firstFailed = 3
+)
 
 func runningRow(g *jobGroup, o listOpts) row {
 	t := g.Tasks[0]
@@ -167,7 +177,7 @@ func runningRow(g *jobGroup, o listOpts) row {
 	}
 	memBar := ""
 	if o.bars {
-		memBar = level(g.Usage.RSS, memKib(g.Mem), bar(g.Usage.RSS, memKib(g.Mem), 5)) + " "
+		memBar = level(g.Usage.RSS, memKib(g.Mem), usedShare(g.Usage.RSS, memKib(g.Mem))) + " "
 	}
 	tasks, where := "", t.Node
 	if g.Total > 1 {
@@ -320,14 +330,20 @@ func failCauses(s *snapshot, o listOpts) (causes []*failCause, jobs, tasks int) 
 }
 
 // failedTable lists the failed jobs with one line each. Jobs with the same
-// error stand together, and only the first one repeats it.
-func failedTable(s *snapshot, o listOpts) (rows []row, tasks int) {
-	causes, _, tasks := failCauses(s, o)
+// error stand together, and only the first one repeats it. The short table
+// has the newest job of each error only.
+func failedTable(s *snapshot, o listOpts, short bool) (rows []row, jobs, tasks int) {
+	causes, jobs, tasks := failCauses(s, o)
 	for _, c := range causes {
 		for i, j := range c.jobs {
 			text := dim("same error")
 			if i == 0 {
 				text = red(c.reason)
+				if n := len(c.jobs); short && n > 1 {
+					text = fmt.Sprintf("%d jobs: ", n) + text
+				}
+			} else if short {
+				break
 			}
 			rows = append(rows, row{key: "fail " + j.key, id: j.key, array: j.array, text: o.columns(j.key, j.last.Name, j.tasks(), endTime(j.last.End), "", "")})
 			at := len(o.columns("", "", "", "", "x", "")) - 1
@@ -335,7 +351,7 @@ func failedTable(s *snapshot, o listOpts) (rows []row, tasks int) {
 			r.text += strings.Repeat(" ", max(1, at-ansi.StringWidth(r.text))) + text
 		}
 	}
-	return rows, tasks
+	return rows, jobs, tasks
 }
 
 // failedRows lists the failed jobs with one row per array, and counts the
@@ -421,7 +437,7 @@ func doneRows(s *snapshot, o listOpts) []row {
 		if e := j.peak; e.RSS > 0 {
 			mem = memField(e.RSS, e.reqMem(), 11)
 			if o.bars {
-				mem += " " + level(e.RSS, memKib(e.reqMem()), bar(e.RSS, memKib(e.reqMem()), 5))
+				mem += " " + level(e.RSS, memKib(e.reqMem()), usedShare(e.RSS, memKib(e.reqMem())))
 			}
 		}
 		rows = append(rows, row{key: "done " + j.key, id: j.key, array: j.array, text: o.columns(j.key, j.last.Name, j.tasks(), endTime(j.last.End), j.took(), mem)})
@@ -430,7 +446,15 @@ func doneRows(s *snapshot, o listOpts) []row {
 }
 
 func (o listOpts) doneHead() string {
-	return o.columns("JOBID", "NAME", "TASKS", "ENDED", "TOOK", "MEM")
+	return o.columns("JOBID", "NAME", "TASKS", "ENDED", "TOOK", o.memHead())
+}
+
+// memHead names the columns for used and requested memory, and its share.
+func (o listOpts) memHead() string {
+	if o.bars {
+		return "MEM USED/ASKED  "
+	}
+	return "MEM        "
 }
 
 // usedMem compares the peak memory of an ended job with its request.
@@ -455,7 +479,7 @@ func shortMem(kib int64) string {
 
 // memText is used and requested memory with a bar.
 func memText(rss, req int64, width int) string {
-	return level(rss, req, bar(rss, req, width)+"  "+shortMem(rss)+" of "+shortMem(req))
+	return level(rss, req, share(rss, req, width)+"  "+shortMem(rss)+" used of "+shortMem(req))
 }
 
 // bar draws a part of a whole in eighths of a character cell.

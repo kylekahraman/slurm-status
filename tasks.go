@@ -114,7 +114,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 	for _, it := range items {
 		longest = max(longest, it.secs)
 	}
-	rows := []row{{text: dim(fmt.Sprintf("%-14s %-12s %-10s %9s %8s  %s", "TASK", "SUBJECT", "STATE", "TIME", "", "DETAIL"))}}
+	rows := []row{{text: dim(fmt.Sprintf("%-14s %-12s %-10s %9s %-10s  %s", "TASK", "SUBJECT", "STATE", "TIME", "VS LONGEST", "DETAIL"))}}
 	if len(items) == 0 {
 		return append(rows, row{text: dim("loading...")})
 	}
@@ -125,7 +125,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 			subject = "-"
 		}
 		state := fmt.Sprintf("%-10s", trunc(it.State, 10))
-		took := fmt.Sprintf("%9s %s", fmtSec(it.secs), bar(it.secs, longest, 8))
+		took := fmt.Sprintf("%9s %s", fmtSec(it.secs), bar(it.secs, longest, 10))
 		detail := ""
 		var more []row
 		switch {
@@ -135,7 +135,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 			if text := shortReason(it.acctEntry, o.reasons); text == above {
 				detail += dim("same error")
 			} else {
-				detail, more = wrapReason(detail, text, 48, o.width)
+				detail, more = wrapReason(detail, text, 50, o.width)
 				above = text
 				if o.short {
 					detail, more = fmt.Sprintf("%-9s  ", endTime(it.End))+red(text), nil
@@ -146,7 +146,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 			state = green(state)
 			detail = memField(u.RSS, g.Mem, 11) + " " + cpuField(u, ok, g.Cpus) + " " + it.live.Left + " left  " + it.live.Node
 		case it.State == "PENDING":
-			state, took = yellow(state), strings.Repeat(" ", 18)
+			state, took = yellow(state), strings.Repeat(" ", 20)
 		default:
 			state, detail = dim(state), fmt.Sprintf("%-9s  ", endTime(it.End))+usedMem(it.acctEntry)
 		}

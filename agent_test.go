@@ -221,25 +221,24 @@ func TestLongListsAndErrors(t *testing.T) {
 		return
 	}
 	count := func(id string) int { return strings.Count(list(), id+" ") }
-	if count("late") != 7 || count("ok") != 7 {
-		t.Errorf("a high screen must be filled:\n%s", list())
+	if count("late") != 1 || !strings.Contains(list(), "7 jobs: hit the time") || !strings.Contains(list(), "+ 6 more") || count("ok") != 7 {
+		t.Errorf("one row per error, and a high screen must be filled:\n%s", list())
 	}
-	m.height = 20
-	if got := count("late"); got != 5 || strings.Count(list(), "+ 2 more") != 2 {
-		t.Fatalf("%d failed jobs shown:\n%s", got, m.View().Content)
+	m.height = 15
+	if count("ok") != 5 || !strings.Contains(list(), "+ 2 more") {
+		t.Errorf("a low screen shows the first jobs:\n%s", list())
 	}
-	for range 5 {
+	m.key("down")
+	m.key("enter")
+	if count("late") != 7 || m.sel[screenJobs].id != "206" {
+		t.Errorf("enter must show the others and select the first of them:\n%s", list())
+	}
+	for m.sel[screenJobs].key != "+FAILED" {
 		m.key("down")
 	}
 	m.key("enter")
-	if view := m.View().Content; count("late") != 7 || count("ok") != 5 || !strings.Contains(view, "> 202") {
-		t.Errorf("enter must show the others and select the first of them:\n%s", view)
-	}
-	m.key("down")
-	m.key("down")
-	m.key("enter")
-	if count("late") != 5 {
-		t.Errorf("enter must hide them again:\n%s", m.View().Content)
+	if count("late") != 1 {
+		t.Errorf("enter must hide them again:\n%s", list())
 	}
 
 	head, more := wrapReason("5 jobs  ", "Error: some words that need more than one line of the screen", 0, 40)

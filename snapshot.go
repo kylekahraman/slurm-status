@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,10 +49,8 @@ type snapshot struct {
 	acct              []acctEntry
 	arrays            map[string][]acctEntry
 	usage             map[string]usage
-	fs, io            string
+	fs, cpuState      string // cpuState: used/idle/other/total CPUs of the cluster
 	queueAt, slowAt   time.Time
-	diskAt            time.Time
-	diskR, diskW      int64
 	queueErr, acctErr error
 	runN, pendN, cpus int
 	runMem            int64
@@ -216,8 +212,7 @@ func loadArrays(ids []string) map[string][]acctEntry {
 // the memory use of ended jobs.
 func takeSnapshot(prev *snapshot, focus string, force, steps bool) *snapshot {
 	start := time.Now()
-	s := &snapshot{diskAt: start}
-	s.diskR, s.diskW = readDiskSectors()
+	s := &snapshot{}
 	slow := prev == nil || force || start.Sub(prev.slowAt) >= slowEvery
 
 	var wg sync.WaitGroup
@@ -229,8 +224,9 @@ func takeSnapshot(prev *snapshot, focus string, force, steps bool) *snapshot {
 	if slow {
 		run(history)
 		run(func() { s.fs = fsLine() })
+		run(func() { s.cpuState = runCmd(5*time.Second, "sinfo", "-h", "-o", "%C") })
 	} else {
-		s.fs = prev.fs
+		s.fs, s.cpuState = prev.fs, prev.cpuState
 	}
 
 	out, err := query(15*time.Second, "squeue", "--me", "-h", "-t", "R,PD", "-o", queueFormat)
@@ -298,7 +294,6 @@ func takeSnapshot(prev *snapshot, focus string, force, steps bool) *snapshot {
 			s.acctErr = prev.acctErr
 		}
 	}
-	s.io = diskRate(prev, s)
 	s.summarise()
 	return s
 }
@@ -357,40 +352,4 @@ func contains(list []string, want string) bool {
 		}
 	}
 	return false
-}
-
-func readDiskSectors() (readSec, writeSec int64) {
-	data, err := os.ReadFile("/proc/diskstats")
-	if err != nil {
-		return 0, 0
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 10 {
-			continue
-		}
-		// Whole devices only; partitions would count twice.
-		if _, err := os.Stat(filepath.Join("/sys/block", f[2])); err != nil {
-			continue
-		}
-		r, _ := strconv.ParseInt(f[5], 10, 64)
-		w, _ := strconv.ParseInt(f[9], 10, 64)
-		readSec += r
-		writeSec += w
-	}
-	return
-}
-
-// diskRate compares with the previous refresh. Without one, there is no
-// interval to measure and the rate is left out.
-func diskRate(prev, s *snapshot) string {
-	if prev == nil || prev.diskR+prev.diskW == 0 {
-		return ""
-	}
-	secs := s.diskAt.Sub(prev.diskAt).Seconds()
-	if secs < 0.5 {
-		return prev.io
-	}
-	rate := func(a, b int64) string { return hbytesB(int64(float64(max(0, b-a)*512) / secs)) }
-	return "io r " + rate(prev.diskR, s.diskR) + "/s w " + rate(prev.diskW, s.diskW) + "/s"
 }

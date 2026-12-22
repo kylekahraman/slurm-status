@@ -21,6 +21,7 @@ const (
 	screenJobs  screen = iota
 	screenTasks        // tasks of one array
 	screenPick         // scripts to submit
+	screenNodes        // nodes and partitions
 	screenForm
 	screenLog
 	screenText // output of why or io
@@ -79,9 +80,9 @@ type tui struct {
 	screen screen
 	back   screen // where log and text screens return to
 	array  string // array shown on the task screen
-	sel    [3]row
-	pos    [3]int // last row of the selection, used when the job is gone
-	top    [3]int // first visible row
+	sel    [4]row
+	pos    [4]int // last row of the selection, used when the job is gone
+	top    [4]int // first visible row
 
 	seq     int // drops answers for a screen that was left
 	title   string
@@ -114,6 +115,12 @@ type tui struct {
 	peekSeq    int
 	peeking    bool
 	peeks      map[string]peek
+	sideAt     int  // lines that the panel is scrolled
+	sideLog    bool // from the end, because it shows a log
+	split      int  // width of the list in percent, 0 for automatic
+	dragging   bool
+	clusterErr error
+	clusterAt  time.Time
 	triedAt    time.Time // snapshot whose running tasks were searched
 
 	confirm string // job to cancel after y
@@ -132,6 +139,7 @@ func openTUI(every time.Duration, build bool) error {
 	}
 	sbatchNotes = io.Discard
 	m := &tui{program: thisProgram(), every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}, notes: map[string]string{}, peeks: map[string]peek{}}
+	m.recall()
 	m.restore()
 	_, err := tea.NewProgram(m).Run()
 	if m.restart && err == nil {
@@ -164,6 +172,9 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 	switch msg := msg.(type) {
 	case peekMsg:
 		m.peeking = false
+		if more := len(msg.log) - len(m.peeks[msg.id].log); msg.id == m.peekID && m.sideLog && m.sideAt > 0 && more > 0 {
+			m.sideAt += more // keep the text in place while the log grows
+		}
 		m.peeks[msg.id] = msg.peek
 		if msg.id != m.peekID && m.snap != nil {
 			return m, m.loadPeek(m.peekID) // the selection went on meanwhile
@@ -182,6 +193,9 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		ended := endedNotice(m.snap, msg.s)
 		m.snap, m.loading = msg.s, false
 		m.gen++
+		if m.screen == screenNodes && time.Since(m.clusterAt) >= slowEvery {
+			defer func() { cmd = tea.Batch(cmd, readCluster) }()
+		}
 		known := maps.Clone(m.notes)
 		cmds := []tea.Cmd{m.readReasons(), func() tea.Msg { return notesMsg(loadNotes(known)) }}
 		if ended != "" {
@@ -221,7 +235,10 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		}
 		return m, m.refresh(true)
 	case clusterMsg:
-		m.cluster = msg.c
+		m.clusterErr = msg.err
+		if msg.c != nil {
+			m.cluster, m.clusterAt = msg.c, time.Now()
+		}
 	case logTickMsg:
 		if msg.seq == m.seq {
 			return m, readLog(m.seq, m.logPath, m.log.size, m.log.written)
@@ -250,6 +267,13 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		m.templates = msg.list
 	case tea.MouseClickMsg:
 		return m, m.click(msg.Mouse())
+	case tea.MouseMotionMsg:
+		m.drag(msg.X)
+	case tea.MouseReleaseMsg:
+		if m.dragging {
+			m.dragging = false
+			m.remember()
+		}
 	case tea.MouseWheelMsg:
 		return m, m.wheel(msg.Mouse())
 	case tea.PasteMsg:
@@ -341,7 +365,35 @@ func (m *tui) key(k string) tea.Cmd {
 		if m.screen == screenText {
 			return m.reload
 		}
+		if m.screen == screenNodes {
+			delete(m.peeks, m.peekID)
+			return tea.Batch(readCluster, m.loadPeek(m.peekID))
+		}
 		return m.refresh(true)
+	case "J", "shift+down", "K", "shift+up", "<", ">", "=":
+		if !m.hasPanel() {
+			if m.isList() {
+				m.notice = fmt.Sprintf("the panel needs a window of %d columns, this one has %d", panelFrom, m.width)
+			}
+			break
+		}
+		switch k {
+		case "J", "shift+down":
+			m.scrollSide(wheelStep)
+		case "K", "shift+up":
+			m.scrollSide(-wheelStep)
+		case "<", ">":
+			step := 5
+			if k == "<" {
+				step = -step
+			}
+			m.resize(m.listWidth()*100/m.width + step)
+			m.remember()
+		case "=":
+			m.split = 0
+			m.remember()
+		}
+		return nil
 	}
 	if m.screen == screenLog || m.screen == screenText {
 		return m.keyText(k)
@@ -384,9 +436,7 @@ func (m *tui) keyList(k string) tea.Cmd {
 	at := m.locate(rows)
 	move := func(step, count int) {
 		for i := at + step; i >= 0 && i < len(rows) && count > 0; i += step {
-			// Titles are a stop only when their jobs are hidden.
-			section, title := strings.CutPrefix(rows[i].key, "#")
-			if rows[i].id != "" || title && m.folded[section] || strings.HasPrefix(rows[i].key, "+") {
+			if rows[i].key != "" {
 				at = i
 				count--
 			}
@@ -397,7 +447,7 @@ func (m *tui) keyList(k string) tea.Cmd {
 	}
 	switch k {
 	case "q", "esc", "left", "h", "backspace":
-		if list == screenTasks || list == screenPick {
+		if list != screenJobs {
 			m.screen, m.array, m.filter = screenJobs, "", ""
 			return nil
 		}
@@ -410,8 +460,9 @@ func (m *tui) keyList(k string) tea.Cmd {
 		m.typing = list != screenTasks
 		return nil
 	case "f":
-		if list != screenPick {
-			return m.openText("", "nodes and partitions", freeOutput)
+		if list == screenJobs || list == screenTasks {
+			m.array = ""
+			return m.openNodes()
 		}
 		return nil
 	case "S":
@@ -446,6 +497,12 @@ func (m *tui) keyList(k string) tea.Cmd {
 	if at < 0 {
 		if k == "n" && list == screenJobs {
 			return m.openBuilder()
+		}
+		return nil
+	}
+	if list == screenNodes {
+		if k == "enter" || k == "right" {
+			return m.openPlace(rows[at].id)
 		}
 		return nil
 	}
@@ -549,6 +606,7 @@ func (m *tui) fold(rows []row, at int) {
 	if ok {
 		m.folded[section] = !m.folded[section]
 		m.sel[screenJobs], m.pos[screenJobs] = rows[at], at
+		m.remember()
 	}
 }
 
@@ -723,18 +781,20 @@ func (m *tui) queued(id string) bool {
 }
 
 // isList tells whether the screen is a list with a selection.
-func (m *tui) isList() bool { return m.screen <= screenPick }
+func (m *tui) isList() bool { return m.screen <= screenNodes }
 
 func (m *tui) rows() []row {
 	switch {
 	case m.screen == screenPick:
 		return m.pickRows()
+	case m.screen == screenNodes:
+		return m.nodeRows()
 	case m.snap == nil:
 		return []row{{text: dim("asking Slurm...")}}
 	case m.screen == screenTasks:
 		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects, m.rowWidth(), m.hasPanel()})
 	}
-	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 100, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, width: m.rowWidth(), height: m.bodyHeight()})
+	rows := jobRows(m.snap, listOpts{live: true, bars: m.rowWidth() >= 84, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, width: m.rowWidth(), height: m.bodyHeight()})
 	if len(rows) == 0 && m.filter != "" {
 		return []row{{text: "no job matches " + m.filter}}
 	}
@@ -784,10 +844,10 @@ func (m *tui) header() []string {
 	if m.snap == nil {
 		lines = []string{dim("SLURM")}
 	} else {
-		lines = headerLines(m.snap)
+		lines = headerLines(m.snap, m.width)
 	}
 	if m.paused {
-		lines[0] += "  ·  " + yellow("PAUSED")
+		lines[0] = yellow("PAUSED ") + lines[0]
 	}
 	switch m.screen {
 	case screenTasks:
@@ -801,6 +861,8 @@ func (m *tui) header() []string {
 		}
 	case screenPick:
 		lines = append(lines[:1], yellow("new job: choose a script"))
+	case screenNodes:
+		lines = append(lines[:1], yellow("nodes and partitions"))
 	case screenForm:
 		lines = append(lines[:1], yellow("new job: "+m.form.from.script))
 	case screenLog:
@@ -832,19 +894,25 @@ func (m *tui) footer() string {
 	case m.notice != "":
 		return m.notice
 	case m.screen == screenForm:
-		return dim("enter next field  ctrl+s submit  ctrl+u clear field  esc back")
-	case (m.screen == screenJobs || m.screen == screenPick) && m.filter != "":
+		return dim("up/down field  left/right change  enter next  ctrl+s submit  ctrl+u clear field  esc back")
+	case (m.screen == screenJobs || m.screen == screenPick || m.screen == screenNodes) && m.filter != "":
 		return yellow("filter: "+m.filter) + dim("   esc clear  / change")
 	case m.screen == screenLog:
 		return dim("esc back  G follow  / search, n older, N newer  e error  [ ] other job  w wrap  c copy path  o less")
 	case m.screen == screenText:
 		return dim("esc back  up/down scroll  r again")
+	case m.screen == screenNodes:
+		return dim("up/down choose  enter whole screen  / filter  r refresh  J K scroll right side  < > resize  esc back")
 	case m.screen == screenPick:
 		return dim("enter choose  / filter  esc back")
 	case m.screen == screenTasks:
 		return dim("esc back  enter log  s slowest first  y why  i io  x cancel  R rerun  r refresh  p pause")
 	}
-	return dim("enter open  l log  y why  u usage  x cancel  R rerun  n new job  f free nodes  S shell  / filter  ? all keys  q quit")
+	keys := "? all keys  q quit  enter open  l log  y why  n new job  f nodes  / filter  x cancel  R rerun  u usage  S shell"
+	if m.hasPanel() {
+		keys += "  J K scroll right side  < > resize"
+	}
+	return dim(keys)
 }
 
 func (m *tui) bodyHeight() int { return max(1, m.height-len(m.header())-2) }
@@ -857,7 +925,7 @@ func (m *tui) wrapped(lines []string, height int) []string {
 			out = append(out, line) // one line each, so that clicks find their field
 			continue
 		}
-		out = append(out, strings.Split(ansi.Hardwrap(line, max(10, m.width), true), "\n")...)
+		out = append(out, strings.Split(ansi.Hardwrap(line, max(10, m.rowWidth()), true), "\n")...)
 	}
 	return out[:min(len(out), height)]
 }
@@ -907,18 +975,20 @@ func (m *tui) View() tea.View {
 			lines = append(lines, mark+rows[i].text)
 		}
 		if m.hasPanel() {
-			id, w := "", m.listWidth()
-			if at >= 0 {
-				id = rows[at].id
-			}
-			lines = append(lines[:len(header)], beside(lines[len(header):], m.panel(id, m.width-w-2, height), w, height)...)
+			w := m.listWidth()
+			lines = append(lines[:len(header)], beside(lines[len(header):], m.side(m.width-w-2, height), w, height)...)
 		} else {
 			for i := len(header); i < len(lines); i++ {
 				lines[i] = ansi.Truncate(lines[i], m.width, "…")
 			}
 		}
 	} else if m.screen == screenForm {
-		lines = append(lines, m.wrapped(m.formLines(), height)...)
+		text := m.wrapped(m.formLines(), height)
+		if m.hasPanel() {
+			w := m.listWidth()
+			text = beside(text, m.side(m.width-w-2, height), w, height)
+		}
+		lines = append(lines, text...)
 	} else {
 		end := len(m.lines) - m.scroll
 		lines = append(lines, m.lines[max(0, end-height):max(0, end)]...)
@@ -945,15 +1015,20 @@ func (m *tui) View() tea.View {
 const logTailBytes = 256 << 10
 
 const keyHelp = `JOBS
-  up/down j k      move                      tab        next section
-  g G              first, last               space      fold a section
+  up/down j k      move, also to the titles  tab        next section
+  g G              first, last               space      fold a section, it stays folded
   /                show only some jobs       p r        pause, refresh now
   enter            tasks of an array, or the log; on "+ more", the other jobs
   l                log                       y          why it waits or failed
   i                memory and disk use now   x          cancel
-  R                run failed tasks again    n          new job
+  R                run failed tasks again    n          build a new job
   u                CPU and memory used, and what to change
-  f                free nodes and limits     S          shell on a compute node
+  f                nodes and partitions      S          shell on a compute node
+
+RIGHT SIDE (windows of 150 columns or more)
+  J K              scroll it                 < >        make the list smaller, larger
+  =                normal size
+  On a title it shows statistics: on FAILED, which errors are the most common.
 
 TASKS OF AN ARRAY
   s                slowest first             enter      log of the task
@@ -967,7 +1042,16 @@ LOG
 
 MOUSE
   click            select, again to open     right      back
-  wheel            scroll                    m          mouse off, to select text
+  wheel            scroll the side under it  m          mouse off, to select text
+  drag             the line in the middle, to resize
+
+WHAT THE NUMBERS MEAN
+  TASKS            running: done of all; failed: failed of all that ended
+  MEM USED/ASKED   the most memory used so far, the request, and the share of it
+                   yellow from 75 %, red from 90 %: close to being killed
+  CPU              cores busy on average / cores asked for
+  TOOK             ~ is the median of the tasks of an array
+  VS LONGEST       time of a task compared with the longest one of its array
 `
 
 // tailLines returns the last lines of a log, at most limit bytes of it.

@@ -237,7 +237,8 @@ func (p *partition) freeCPUs() (free int64) {
 	return free
 }
 
-func (c *cluster) lines() []string {
+// rows lists the nodes and then the partitions. Both can be selected.
+func (c *cluster) rows() []row {
 	var free, total int64
 	idle := 0
 	for _, n := range c.nodes {
@@ -247,7 +248,10 @@ func (c *cluster) lines() []string {
 			idle++
 		}
 	}
-	lines := []string{fmt.Sprintf("%s  %d of %d CPUs  ·  %d of %d nodes empty", yellow("FREE NOW"), free, total, idle, len(c.nodes))}
+	rows := []row{{text: fmt.Sprintf("%s  %d of %d CPUs  ·  %d of %d nodes empty", yellow("FREE NOW"), free, total, idle, len(c.nodes))}, {}, {text: dim(nodeHead)}}
+	for _, n := range c.nodes {
+		rows = append(rows, row{key: "node " + n.name, id: "node " + n.name, text: c.nodeLine(n)})
+	}
 	var pools []string
 	seen := map[string]bool{}
 	for _, p := range c.parts {
@@ -281,8 +285,8 @@ func (c *cluster) lines() []string {
 				if best.free > 0 {
 					text += fmt.Sprintf("; emptiest node: %d CPUs, %s", best.free, hbytes(best.memFree))
 				}
-				lines = append(lines, "", pool+"  "+dim(text),
-					dim(fmt.Sprintf("  %-13s %-9s %-11s %7s %8s  %s", "PARTITION", "MAX TIME", "MEM PER CPU", "WAITING", "PRIORITY", "LIMIT PER PERSON")))
+				rows = append(rows, row{}, row{text: cyan("PARTITIONS OF "+pool) + "  " + dim(text)},
+					row{text: dim(fmt.Sprintf("%-13s %-9s %-11s %7s %8s  %s", "PARTITION", "MAX TIME", "MEM PER CPU", "WAITING", "PRIORITY", "LIMIT PER PERSON"))})
 			}
 			name, mem := p.name, "any"
 			if p.byDefault {
@@ -298,33 +302,47 @@ func (c *cluster) lines() []string {
 			if !p.up {
 				note = red("closed")
 			}
-			lines = append(lines, strings.TrimRight(fmt.Sprintf("  %-13s %-9s %-11s %7d %8s  %s", name, longTime(p.maxSec), mem, p.waiting, p.prio, note), " "))
+			rows = append(rows, row{key: "part " + p.name, id: "part " + p.name,
+				text: strings.TrimRight(fmt.Sprintf("%-13s %-9s %-11s %7d %8s  %s", name, longTime(p.maxSec), mem, p.waiting, p.prio, note), " ")})
 		}
 	}
-	lines = append(lines, "", dim("* used when a job names no partition. A higher priority starts sooner."))
+	rows = append(rows, row{}, row{text: dim("* used when a job names no partition. A higher priority starts sooner.")})
 	if c.maxIndex > 0 {
-		lines = append(lines, dim(fmt.Sprintf("Array indices go up to %d.", c.maxIndex-1)))
+		rows = append(rows, row{text: dim(fmt.Sprintf("Array indices go up to %d.", c.maxIndex-1))})
 	}
-	lines = append(lines, "", dim(fmt.Sprintf("  %-16s %-10s %-10s %10s %9s  %s", "NODE", "STATE", "CPUS USED", "CPUS FREE", "MEM FREE", "YOUR JOBS")))
-	for _, n := range c.nodes {
-		state := fmt.Sprintf("%-10s", trunc(n.state, 10))
-		note := ""
-		if n.mine > 0 {
-			note = strconv.Itoa(n.mine)
-		}
-		switch n.state {
-		case "idle":
-			state = green(state)
-		case "mixed", "allocated":
-		default:
-			state = red(state)
-			note = strings.TrimSpace(note + " " + red(c.reasons[n.name]))
-		}
-		mem := hbytes(n.memFree)
-		if mem == "" {
-			mem = "0"
-		}
-		lines = append(lines, strings.TrimRight(fmt.Sprintf("  %-16s %s %s %10d %9s  %s", trunc(n.name, 16), state, bar(n.cpus-n.free, n.cpus, 10), n.free, mem, note), " "))
+	return rows
+}
+
+const nodeHead = "NODE             STATE      CPUS IN USE      CPUS FREE  MEM FREE  YOUR JOBS"
+
+func (c *cluster) nodeLine(n *node) string {
+	state, note := fmt.Sprintf("%-10s", trunc(n.state, 10)), ""
+	if n.mine > 0 {
+		note = strconv.Itoa(n.mine)
+	}
+	used := fmt.Sprintf("%-15s", "")
+	switch n.state {
+	case "idle":
+		state = green(state)
+	case "mixed", "allocated":
+	default:
+		state = red(state)
+		note = strings.TrimSpace(note + " " + red(c.reasons[n.name]))
+	}
+	if n.cpus > 0 {
+		used = share(n.cpus-n.free, n.cpus, 10)
+	}
+	mem := hbytes(n.memFree)
+	if mem == "" {
+		mem = "0"
+	}
+	return strings.TrimRight(fmt.Sprintf("%-16s %s %s %10d %9s  %s", trunc(n.name, 16), state, used, n.free, mem, note), " ")
+}
+
+func (c *cluster) lines() []string {
+	var lines []string
+	for _, r := range c.rows() {
+		lines = append(lines, r.text)
 	}
 	return lines
 }
@@ -337,11 +355,14 @@ func freeOutput(string) (string, error) {
 	return strings.Join(c.lines(), "\n") + "\n", nil
 }
 
-type clusterMsg struct{ c *cluster }
+type clusterMsg struct {
+	c   *cluster
+	err error
+}
 
 func readCluster() tea.Msg {
-	c, _ := loadCluster() // without it the form shows no limits
-	return clusterMsg{c}
+	c, err := loadCluster()
+	return clusterMsg{c, err}
 }
 
 // setting is what a field of the form amounts to: its own text, or the

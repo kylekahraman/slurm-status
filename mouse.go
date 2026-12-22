@@ -8,6 +8,15 @@ import (
 
 const wheelStep = 3
 
+// drag moves the line between the list and the panel.
+func (m *tui) drag(x int) {
+	if m.dragging && m.hasPanel() {
+		m.resize(x * 100 / m.width)
+	}
+}
+
+func (m *tui) resize(percent int) { m.split = min(75, max(25, percent)) }
+
 // click selects the line under the pointer. A click on the selected job opens
 // it, a click on a section title folds it, and a right click goes back.
 func (m *tui) click(msg tea.Mouse) tea.Cmd {
@@ -21,7 +30,8 @@ func (m *tui) click(msg tea.Mouse) tea.Cmd {
 		return m.key("esc")
 	}
 	line := msg.Y - len(m.header())
-	if m.hasPanel() && msg.X >= m.listWidth() {
+	if m.hasPanel() && msg.X >= m.listWidth()-1 {
+		m.dragging = msg.Button == tea.MouseLeft && msg.X <= m.listWidth()+1
 		return nil
 	}
 	if msg.Button != tea.MouseLeft || line < 0 || line >= m.bodyHeight() {
@@ -65,6 +75,14 @@ func (m *tui) wheel(msg tea.Mouse) tea.Cmd {
 		return nil
 	}
 	if m.ask != nil || m.confirm != "" {
+		return nil
+	}
+	if m.hasPanel() && msg.X > m.listWidth() {
+		step := wheelStep
+		if k == "up" {
+			step = -step
+		}
+		m.scrollSide(step)
 		return nil
 	}
 	for range wheelStep {

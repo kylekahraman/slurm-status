@@ -92,7 +92,7 @@ func TestSnapshot(t *testing.T) {
 	if s3.queueErr == nil || s3.runN != 3 || s3.groups[0].Total != 32 {
 		t.Errorf("after a failure: err %v, running %d", s3.queueErr, s3.runN)
 	}
-	if first := takeSnapshot(nil, "", false, true); !strings.Contains(headerLines(first)[0], "queue unknown") {
+	if first := takeSnapshot(nil, "", false, true); !strings.Contains(headerLines(first, 0)[0], "queue unknown") {
 		t.Error("a failed squeue must not look like an empty queue")
 	}
 }
@@ -128,9 +128,10 @@ func TestTUI(t *testing.T) {
 		t.Error("an ended job must not be offered for cancelling")
 	}
 	run(m.key("g"))
-	if !strings.Contains(view(), "RUNNING") {
-		t.Errorf("headings must be visible at the top:\n%s", view())
+	if !strings.Contains(view(), "> ▾ RUNNING") {
+		t.Errorf("the title must be selected at the top:\n%s", view())
 	}
+	run(m.key("j"))
 	run(m.key("x"))
 	run(m.key("n"))
 	if _, err := os.Stat(os.Getenv("CANCEL_LOG")); err == nil {
@@ -732,7 +733,19 @@ func TestPanel(t *testing.T) {
 		t.Error("a click on the panel must not open the job")
 	}
 	m.width = 100
-	if view := m.View().Content; strings.Contains(view, "│") || !strings.Contains(view, "Error: word") {
+	if view := m.View().Content; strings.Contains(view, "LOG OF") || !strings.Contains(view, "Error: word") {
 		t.Errorf("narrow screens have no panel:\n%s", view)
 	}
+}
+
+// The view remembers folded sections. Tests must not change those of the user.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "slurm-status")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_STATE_HOME", dir)
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }

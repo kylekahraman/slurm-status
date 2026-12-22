@@ -71,7 +71,10 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 `slurm w` keeps the job list on screen and refreshes it in the background.
 The lists fill the height of the window. From 150 columns on, a panel on the
 right shows the selected job: its note, memory and time, the whole error, CPU use
-with advice for ended jobs, and the end of its log. `TASKS` is done of all for
+with advice for ended jobs, and the end of its log. On the title of a section it
+shows statistics, such as the most common errors. Of failed jobs, the list shows
+the newest one per error; `+ more` opens the rest. Folded sections and the width
+of the panel are remembered in `~/.local/state/slurm-status/view.json`. `TASKS` is done of all for
 running arrays, and failed of all that ended for failed ones.
 
 | Key | Action |
@@ -79,14 +82,16 @@ running arrays, and failed of all that ended for failed ones.
 | up/down or `j`/`k`, `g`/`G` | move, jump to the first or last job |
 | `tab`, `shift+tab` | next or previous section |
 | `space` | fold the section, or open it again |
+| `J`, `K` | scroll the panel; so does the wheel over it |
+| `<`, `>`, `=` | make the list smaller, larger, or normal; or drag the line |
 | `/` | show only jobs whose name or ID contains a text; `esc` clears it |
 | `enter` | open an array's tasks, or the log of a single job |
 | `s` | on the task screen: sort by time, slowest first |
 | `l` | follow the log; `up` scrolls back, `G` follows again |
 | `y`, `i`, `u` | `slurm why`, `slurm io` or `slurm eff` for the selected job |
 | `x` | cancel the job, array or task, after a `y` |
-| `n` | put a new job together |
-| `f` | free nodes and partition limits |
+| `n` | put a new job together; left/right change memory, time, CPUs and partition |
+| `f` | nodes and partitions; the panel shows who runs what on a node |
 | `S` | shell on a compute node, in the default partition |
 | `?` | all keys |
 | `R` | run the failed tasks again, after a `y`; needs `slurm run` |

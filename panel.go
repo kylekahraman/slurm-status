@@ -14,7 +14,7 @@ import (
 const (
 	panelFrom = 150 // screen width from which the selected job has a panel
 	peekDelay = 200 * time.Millisecond
-	peekLines = 200
+	peekLines = 2000
 )
 
 // peek is what the panel shows of a job beyond the snapshot.
@@ -23,6 +23,7 @@ type peek struct {
 	path string
 	log  []string
 	use  string // report on CPU and memory, for ended jobs
+	at   time.Time
 }
 
 type (
@@ -34,13 +35,16 @@ type (
 )
 
 func (m *tui) hasPanel() bool {
-	return m.width >= panelFrom && m.snap != nil && (m.screen == screenJobs || m.screen == screenTasks)
+	return m.width >= panelFrom && m.snap != nil && m.screen <= screenForm
 }
 
 // listWidth is the room for the list, without the panel.
 func (m *tui) listWidth() int {
 	if m.hasPanel() {
-		return max(104, m.width*52/100)
+		if m.split == 0 {
+			return max(104, m.width*52/100)
+		}
+		return min(max(50, m.width*m.split/100), m.width-40)
 	}
 	return m.width
 }
@@ -73,10 +77,11 @@ func (m *tui) follow(msg tea.Msg) tea.Cmd {
 		}
 		return m.loadPeek(m.peekID)
 	}
-	id := m.selected().id
+	id := m.target()
 	if id != m.peekID {
 		m.peekID = id
 		m.peekSeq++
+		m.sideAt = 0
 		seq := m.peekSeq
 		return tea.Tick(peekDelay, func(time.Time) tea.Msg { return peekTickMsg{seq} })
 	}
@@ -87,6 +92,12 @@ func (m *tui) follow(msg tea.Msg) tea.Cmd {
 }
 
 func (m *tui) loadPeek(id string) tea.Cmd {
+	if kind, _, other := strings.Cut(id, " "); other {
+		if kind == "node" || kind == "script" {
+			return m.loadText(id)
+		}
+		return nil
+	}
 	e, ok := peekEntry(m.snap, id)
 	if !ok || m.peeking {
 		return nil
@@ -105,7 +116,7 @@ func (m *tui) loadPeek(id string) tea.Cmd {
 			p.path = logFinder(history)(e)
 		}
 		if p.path != "" {
-			p.log, _ = tailLines(p.path, 32<<10)
+			p.log, _ = tailLines(p.path, 128<<10)
 			p.log = p.log[max(0, len(p.log)-peekLines):]
 		}
 		if !live {
@@ -198,7 +209,7 @@ func (m *tui) panel(id string, width, height int) []string {
 			}
 		}
 		if !isTask && g.Total > 1 {
-			text := green(bar(int64(g.Done), int64(g.Total), wide)) + fmt.Sprintf("  %d of %d done, %d running", g.Done, g.Total, g.Run)
+			text := green(share(int64(g.Done), int64(g.Total), wide)) + fmt.Sprintf("  %d of %d done, %d running", g.Done, g.Total, g.Run)
 			if g.Pend > 0 {
 				text += fmt.Sprintf(", %d waiting", g.Pend)
 			}
@@ -213,14 +224,15 @@ func (m *tui) panel(id string, width, height int) []string {
 			u, sampled = m.snap.usage[t.Raw], true
 		}
 		spent, left := elapsedSec(t.Elapsed), leftSec(t.Left)
-		text := t.Elapsed + ", " + t.Left + " left"
+		text := t.Elapsed + " so far, " + t.Left + " left"
 		if left < 1<<62 && spent+left > 0 {
-			text = level(spent, spent+left, bar(spent, spent+left, wide)) + "  " + text
+			text = level(spent, spent+left, share(spent, spent+left, wide)) + "  " + text
 		}
 		add("time", text)
 		add("memory", memText(u.RSS, memKib(g.Mem), wide))
 		if sampled {
-			add("cpu", fmt.Sprintf("%.1f of %s busy on average", u.Cores, plural(max(1, g.Cpus), "CPU")))
+			cpus := max(1, g.Cpus)
+			add("cpu", share(int64(u.Cores*100), int64(cpus)*100, wide)+fmt.Sprintf("  %.1f of %s busy on average", u.Cores, plural(cpus, "CPU")))
 		}
 		add("node", t.Node+", "+g.Part)
 	case g != nil && !known:
@@ -262,8 +274,15 @@ func (m *tui) panel(id string, width, height int) []string {
 	case p.path == "":
 		out = append(out, "", dim("no log found"))
 	case room > 0:
-		title("LOG OF " + p.task + "  " + dim(filepath.Base(p.path)))
-		for _, l := range p.log[max(0, len(p.log)-room):] {
+		m.sideLog = true
+		m.sideAt = min(m.sideAt, max(0, len(p.log)-room))
+		end := len(p.log) - m.sideAt
+		where := dim(filepath.Base(p.path))
+		if m.sideAt > 0 {
+			where += yellow(fmt.Sprintf("  %d lines below, J goes down", m.sideAt))
+		}
+		title("LOG OF " + p.task + "  " + where)
+		for _, l := range p.log[max(0, end-room):end] {
 			l = ansi.Truncate(l, width, "…")
 			if isTrouble(l) {
 				l = red(l)

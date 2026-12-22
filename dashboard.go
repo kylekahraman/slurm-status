@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 func fsPaths() []string {
@@ -65,15 +67,13 @@ func fsLine() string {
 			label = mnt
 		}
 		pct, err := strconv.Atoi(strings.TrimSuffix(capStr, "%"))
-		capColored := capStr
+		full := capStr + " full"
 		if err == nil {
 			switch {
 			case pct >= 90:
-				capColored = red(capStr)
+				full = red(full)
 			case pct >= 75:
-				capColored = yellow(capStr)
-			default:
-				capColored = green(capStr)
+				full = yellow(full)
 			}
 		}
 		availK, _ := strconv.ParseInt(avail, 10, 64)
@@ -81,16 +81,16 @@ func fsLine() string {
 		if free == "" {
 			free = "0K"
 		}
-		entry := label + " " + capColored + " (" + free + " free"
-		inoOut := runCmd(2*time.Second, "df", "-P", "-i", p)
-		inoLines := strings.Split(strings.TrimSpace(inoOut), "\n")
+		entry := label + " " + full + ", " + free + " free"
+		// The number of files has a limit as well, but it is rarely the problem.
+		inoLines := strings.Split(strings.TrimSpace(runCmd(2*time.Second, "df", "-P", "-i", p)), "\n")
 		if len(inoLines) >= 2 {
-			inf := strings.Fields(inoLines[1])
-			if len(inf) >= 5 && inf[4] != "-" {
-				entry += ", ino " + inf[4]
+			if f := strings.Fields(inoLines[1]); len(f) >= 5 {
+				if n, err := strconv.Atoi(strings.TrimSuffix(f[4], "%")); err == nil && n >= 75 {
+					entry += ", " + red(f[4]+" of its file count")
+				}
 			}
 		}
-		entry += ")"
 		parts = append(parts, entry)
 	}
 	if len(parts) == 0 {
@@ -106,27 +106,60 @@ func trunc(s string, n int) string {
 	return s
 }
 
-func headerLines(s *snapshot) []string {
-	line := dim("SLURM") + "  " + time.Now().Format("15:04")
-	if s.queueErr != nil && s.queueAt.IsZero() || s.queueErr != nil && s.groups == nil {
-		line += "  ·  " + red("queue unknown")
+// count is a bold number with its word, grey when there is nothing to see.
+func count(n int, word, colour string) string {
+	if n == 0 {
+		return dim("0 " + word)
+	}
+	return color("\x1b[1"+colour+"m", strconv.Itoa(n)+" "+word)
+}
+
+// headerLines puts the state of everything in one line if the screen is wide
+// enough, else in as few as it takes.
+func headerLines(s *snapshot, width int) []string {
+	if width <= 0 {
+		width = 100
+	}
+	first := color("\x1b[1;7m", " SLURM ") + "  "
+	if s.queueErr != nil && (s.queueAt.IsZero() || s.groups == nil) {
+		first += red("queue unknown")
 	} else {
-		line += fmt.Sprintf("  ·  %d running  %d queued", s.runN, s.pendN)
+		first += count(s.runN, "running", ";32") + "  " + count(s.pendN, "queued", "")
 	}
-	var past []string
-	if s.doneN > 0 {
-		past = append(past, fmt.Sprintf("%d done", s.doneN))
-	}
-	if n := len(s.fails); n > 0 {
-		past = append(past, red(fmt.Sprintf("%d failed", n)))
-	}
+	past := dim("24 h: ") + count(s.doneN, "done", "") + "  " + count(len(s.fails), "failed", ";31")
 	if s.cancelN > 0 {
-		past = append(past, yellow(fmt.Sprintf("%d cancelled", s.cancelN)))
+		past += "  " + count(s.cancelN, "cancelled", ";33")
 	}
-	if len(past) > 0 {
-		line += "  ·  24 h: " + strings.Join(past, ", ")
+	left := []string{first, past}
+	if s.runN > 0 {
+		left = append(left, dim("reserved ")+fmt.Sprintf("%s, %s memory", plural(s.cpus, "CPU"), shortMem(s.runMem)))
 	}
-	lines := []string{line}
+	var right []string
+	if f := strings.Split(strings.TrimSpace(s.cpuState), "/"); len(f) == 4 { // used, idle, other, total
+		right = append(right, dim("cluster ")+f[1]+" of "+f[3]+" CPUs free")
+	}
+	if s.fs != "" {
+		right = append(right, dim("disk ")+s.fs)
+	}
+	right = append(right, time.Now().Format("15:04"))
+
+	gap := dim("  │  ")
+	a, b := strings.Join(left, gap), strings.Join(right, gap)
+	lines := []string{a + strings.Repeat(" ", max(0, width-ansi.StringWidth(a)-ansi.StringWidth(b))) + b}
+	if ansi.StringWidth(a)+ansi.StringWidth(b)+4 > width {
+		lines = nil
+		line := ""
+		for _, part := range append(left, right...) {
+			if line != "" && ansi.StringWidth(line)+5+ansi.StringWidth(part) > width {
+				lines, line = append(lines, line), ""
+			}
+			if line != "" {
+				line += gap
+			}
+			line += part
+		}
+		lines = append(lines, line)
+	}
 	if err := s.queueErr; err != nil {
 		msg := err.Error()
 		if s.groups != nil {
@@ -136,16 +169,6 @@ func headerLines(s *snapshot) []string {
 	}
 	if s.acctErr != nil {
 		lines = append(lines, red(s.acctErr.Error()))
-	}
-	if s.fs != "" {
-		fs := dim("FS") + "  " + s.fs
-		if s.io != "" {
-			fs += " · " + s.io
-		}
-		lines = append(lines, fs)
-	}
-	if s.runN > 0 {
-		lines = append(lines, fmt.Sprintf("%s  %d tasks · %d cpus · %s RAM reserved", dim("REQ"), s.runN, s.cpus, hbytes(s.runMem)))
 	}
 	return lines
 }
@@ -196,7 +219,7 @@ func endTime(end string) string {
 func cmdDashboard() {
 	s := takeSnapshot(nil, "", false, false)
 	var b strings.Builder
-	for _, line := range headerLines(s) {
+	for _, line := range headerLines(s, screenWidth()) {
 		b.WriteString(line + "\n")
 	}
 	b.WriteByte('\n')

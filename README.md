@@ -69,6 +69,10 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 ### Live view
 
 `slurm w` keeps the job list on screen and refreshes it in the background.
+The lists fill the height of the window. From 150 columns on, a panel on the
+right shows the selected job: its note, memory and time, the whole error, CPU use
+with advice for ended jobs, and the end of its log. `TASKS` is done of all for
+running arrays, and failed of all that ended for failed ones.
 
 | Key | Action |
 | --- | --- |
@@ -79,7 +83,7 @@ seconds, so use at least 60 seconds before concluding that a task is idle.
 | `enter` | open an array's tasks, or the log of a single job |
 | `s` | on the task screen: sort by time, slowest first |
 | `l` | follow the log; `up` scrolls back, `G` follows again |
-| `y`, `i` | `slurm why` or `slurm io` for the selected job |
+| `y`, `i`, `u` | `slurm why`, `slurm io` or `slurm eff` for the selected job |
 | `x` | cancel the job, array or task, after a `y` |
 | `n` | put a new job together |
 | `f` | free nodes and partition limits |
@@ -190,8 +194,8 @@ blocks, and values that a command produces, are not followed.
 | `slurm l --path <id>` | path of the log |
 | `slurm l --tail <n> [--grep <text>] <id or path>` | end of the log without repetitions and old progress bars |
 
-A note such as `slurm submit --comment="try lag 3" job.sh` appears above the key
-help in `slurm w` when the job is selected, so you can see what an agent is doing.
+A note such as `slurm submit --comment="try lag 3" job.sh` appears in
+`slurm w` when the job is selected, so you can see what an agent is doing.
 
 `slurm wait` returns early when a job can never start, or when the first three
 tasks of an array all failed. `q`, `f`, `t` and `free` also take `--json`.

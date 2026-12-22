@@ -45,7 +45,8 @@ type taskOpts struct {
 	slowest  bool // sort by time instead of by state
 	reasons  map[string]string
 	subjects map[string]string
-	width    int // of the screen, 0 to leave long errors on one line
+	width    int  // of the list, 0 to leave long errors on one line
+	short    bool // cut long errors, the panel shows them
 }
 
 type taskItem struct {
@@ -136,6 +137,9 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 			} else {
 				detail, more = wrapReason(detail, text, 48, o.width)
 				above = text
+				if o.short {
+					detail, more = fmt.Sprintf("%-9s  ", endTime(it.End))+red(text), nil
+				}
 			}
 		case it.live != nil && g != nil:
 			u, ok := s.usage[it.live.Raw]

@@ -120,7 +120,7 @@ func TestTUI(t *testing.T) {
 		t.Fatalf("first job is not selected:\n%s", view())
 	}
 	run(m.key("G"))
-	if !strings.Contains(view(), ">   401 ") || strings.Count(view(), "\n") != 11 {
+	if !strings.Contains(view(), "> 401 ") || strings.Count(view(), "\n") != 11 {
 		t.Fatalf("the last failure must scroll into view:\n%s", view())
 	}
 	run(m.key("x"))
@@ -190,7 +190,7 @@ func TestDoneRows(t *testing.T) {
 	}
 	s.fails = failedEntries(s.acct)
 	rows := doneRows(s, listOpts{})
-	if len(rows) != 1 || rows[0].id != "8" || rows[0].array || !strings.Contains(rows[0].text, "used 2M of 8G") {
+	if len(rows) != 1 || rows[0].id != "8" || rows[0].array || !strings.Contains(rows[0].text, "2M/8G") {
 		t.Fatalf("got %+v", rows)
 	}
 }
@@ -280,7 +280,7 @@ func TestPeakMemoryKeepsItsRequest(t *testing.T) {
 		{ID: "7_1", State: "COMPLETED", End: "2026-01-01T10:00:00", RSS: 18 << 20, ReqMem: "31Gn"},
 		{ID: "7_2", State: "COMPLETED", End: "2026-01-01T11:00:00", RSS: 5 << 20, ReqMem: "12Gn"},
 	}
-	if got := doneRows(&snapshot{acct: rows}, listOpts{})[0].text; !strings.Contains(got, "used 18.0G of 31G") {
+	if got := doneRows(&snapshot{acct: rows}, listOpts{})[0].text; !strings.Contains(got, "18G/31G") {
 		t.Errorf("got %q", got)
 	}
 }
@@ -668,5 +668,58 @@ func TestElapsedSec(t *testing.T) {
 		if got := elapsedSec(in); got != want {
 			t.Errorf("%s: got %d, want %d", in, got, want)
 		}
+	}
+}
+
+// Sizes such as 32000M must not push the columns after them out of line.
+func TestColumnsStayInLine(t *testing.T) {
+	g := func(key, mem string, rss int64) *jobGroup {
+		return &jobGroup{Key: key, Name: "a_name_longer_than_its_column", Mem: mem, Cpus: 16, Run: 1, Total: 1, Sampled: 1,
+			Tasks: []task{{ID: key, Elapsed: "1-02:03:04", Left: "5:00"}}, Usage: usage{RSS: rss, Cores: 13.4}}
+	}
+	s := &snapshot{groups: []*jobGroup{g("1", "32000M", 23450<<10), g("2", "4G", 900<<10), g("3", "125G", 120<<20)}}
+	for _, o := range []listOpts{{live: true, width: 78}, {live: true, width: 107, bars: true}} {
+		rows := jobRows(s, o)
+		want := strings.Index(rows[1].text, "CPU")
+		for _, r := range rows[2:] {
+			at := strings.Index(r.text, "13.4/16")
+			if at < 0 || len([]rune(r.text[:at])) != want || len([]rune(r.text)) > o.width {
+				t.Errorf("CPU column is not at %d of %d:\n%s\n%s", want, o.width, rows[1].text, r.text)
+			}
+		}
+	}
+}
+
+func TestPanel(t *testing.T) {
+	fakeSlurm(t)
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "logs"), 0o755)
+	os.WriteFile(filepath.Join(dir, "logs", "a_7_2.out"), []byte("first line\nlast words\n"), 0o644)
+	long := "Error: " + strings.Repeat("word ", 40) + "end"
+	s := &snapshot{acct: []acctEntry{
+		{ID: "7_1", State: "COMPLETED", Elapsed: "1:00", End: "2026-01-01T11:00:00", WorkDir: dir, Name: "arr"},
+		{ID: "7_2", State: "FAILED", Elapsed: "1:00", End: "2026-01-01T10:00:00", WorkDir: dir, Name: "arr", ReqMem: "8Gn", Cpus: "1"}}}
+	m := &tui{snap: s, width: 200, height: 40, peeks: map[string]peek{}, reasons: map[string]string{"7_2": long}}
+	_, load := m.Update(m.follow(nil)())
+	m.Update(load())
+	view := m.View().Content
+	for _, want := range []string{"state     failed", "word end", "LOG OF 7_2", "last words", "1 CPU,"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("missing %q in\n%s", want, view)
+		}
+	}
+	if strings.Count(view, "\n") != 39 {
+		t.Errorf("%d lines", strings.Count(view, "\n")+1)
+	}
+	if m.peeking || m.loadPeek("7") != nil {
+		t.Error("an ended job must be read only once")
+	}
+	m.click(tea.Mouse{Button: tea.MouseLeft, X: 150, Y: len(m.header()) + 2})
+	if m.screen != screenJobs {
+		t.Error("a click on the panel must not open the job")
+	}
+	m.width = 100
+	if view := m.View().Content; strings.Contains(view, "│") || !strings.Contains(view, "Error: word") {
+		t.Errorf("narrow screens have no panel:\n%s", view)
 	}
 }

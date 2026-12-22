@@ -214,15 +214,25 @@ func TestLongListsAndErrors(t *testing.T) {
 	}
 	s.summarise()
 	m := &tui{snap: s, width: 100, height: 40, folded: map[string]bool{}, all: map[string]bool{}}
-	count := func(id string) int { return strings.Count(m.View().Content, id+" ") }
-	if got := count("late"); got != 5 || strings.Count(m.View().Content, "+ 2 more") != 2 {
+	list := func() (text string) {
+		for _, r := range m.rows() {
+			text += r.text + "\n"
+		}
+		return
+	}
+	count := func(id string) int { return strings.Count(list(), id+" ") }
+	if count("late") != 7 || count("ok") != 7 {
+		t.Errorf("a high screen must be filled:\n%s", list())
+	}
+	m.height = 20
+	if got := count("late"); got != 5 || strings.Count(list(), "+ 2 more") != 2 {
 		t.Fatalf("%d failed jobs shown:\n%s", got, m.View().Content)
 	}
 	for range 5 {
 		m.key("down")
 	}
 	m.key("enter")
-	if view := m.View().Content; count("late") != 7 || count("ok") != 5 || !strings.Contains(view, ">   202") {
+	if view := m.View().Content; count("late") != 7 || count("ok") != 5 || !strings.Contains(view, "> 202") {
 		t.Errorf("enter must show the others and select the first of them:\n%s", view)
 	}
 	m.key("down")

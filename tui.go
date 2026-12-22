@@ -110,6 +110,10 @@ type tui struct {
 	notes      map[string]string // by job ID
 	slowest    bool
 	readingLog bool
+	peekID     string // job in the panel
+	peekSeq    int
+	peeking    bool
+	peeks      map[string]peek
 	triedAt    time.Time // snapshot whose running tasks were searched
 
 	confirm string // job to cancel after y
@@ -127,7 +131,7 @@ func openTUI(every time.Duration, build bool) error {
 		return fmt.Errorf("this view needs a terminal; use plain slurm in scripts")
 	}
 	sbatchNotes = io.Discard
-	m := &tui{program: thisProgram(), every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}, notes: map[string]string{}}
+	m := &tui{program: thisProgram(), every: every, build: build, width: 100, height: 24, folded: map[string]bool{}, all: map[string]bool{}, reasons: map[string]string{}, subjects: map[string]string{}, notes: map[string]string{}, peeks: map[string]peek{}}
 	m.restore()
 	_, err := tea.NewProgram(m).Run()
 	if m.restart && err == nil {
@@ -148,8 +152,22 @@ func (m *tui) refresh(force bool) tea.Cmd {
 	return func() tea.Msg { return snapMsg{takeSnapshot(prev, focus, force, true)} }
 }
 
-func (m *tui) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
+func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, cmd := m.update(msg)
+	if next := m.follow(msg); next != nil {
+		cmd = tea.Batch(cmd, next)
+	}
+	return m, cmd
+}
+
+func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 	switch msg := msg.(type) {
+	case peekMsg:
+		m.peeking = false
+		m.peeks[msg.id] = msg.peek
+		if msg.id != m.peekID && m.snap != nil {
+			return m, m.loadPeek(m.peekID) // the selection went on meanwhile
+		}
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		if m.screen == screenLog && len(m.log.raw) > 0 {
@@ -714,9 +732,9 @@ func (m *tui) rows() []row {
 	case m.snap == nil:
 		return []row{{text: dim("asking Slurm...")}}
 	case m.screen == screenTasks:
-		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects, m.width - 2})
+		return taskRows(m.snap, m.array, taskOpts{m.slowest, m.reasons, m.subjects, m.rowWidth(), m.hasPanel()})
 	}
-	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 110, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, width: m.width - 2})
+	rows := jobRows(m.snap, listOpts{live: true, bars: m.width >= 100, folded: m.folded, all: m.all, filter: m.filter, reasons: m.reasons, width: m.rowWidth(), height: m.bodyHeight()})
 	if len(rows) == 0 && m.filter != "" {
 		return []row{{text: "no job matches " + m.filter}}
 	}
@@ -826,7 +844,7 @@ func (m *tui) footer() string {
 	case m.screen == screenTasks:
 		return dim("esc back  enter log  s slowest first  y why  i io  x cancel  R rerun  r refresh  p pause")
 	}
-	return dim("enter open  l log  y why  x cancel  R rerun  n new job  f free nodes  S shell  / filter  ? all keys  q quit")
+	return dim("enter open  l log  y why  u usage  x cancel  R rerun  n new job  f free nodes  S shell  / filter  ? all keys  q quit")
 }
 
 func (m *tui) bodyHeight() int { return max(1, m.height-len(m.header())-2) }
@@ -844,14 +862,27 @@ func (m *tui) wrapped(lines []string, height int) []string {
 	return out[:min(len(out), height)]
 }
 
+// about is the full error of a failed job, or the note of another one.
+func (m *tui) about(r row) string {
+	if strings.HasPrefix(r.key, "fail ") {
+		if e, ok := peekEntry(m.snap, r.id); ok && isFailState(e.State) {
+			return red(shortReason(e, m.reasons))
+		}
+	}
+	if note := m.notes[r.id]; note != "" {
+		return dim("note: " + note)
+	}
+	return ""
+}
+
 func (m *tui) View() tea.View {
 	header, height, note := m.header(), m.bodyHeight(), ""
 	lines := append([]string{}, header...)
 	if m.isList() {
 		rows := m.rows()
 		at := m.locate(rows)
-		if m.screen == screenJobs && at >= 0 {
-			note = m.notes[rows[at].id]
+		if m.screen == screenJobs && at >= 0 && !m.hasPanel() {
+			note = m.about(rows[at])
 		}
 		top := &m.top[m.screen]
 		if at >= 0 {
@@ -875,6 +906,17 @@ func (m *tui) View() tea.View {
 			}
 			lines = append(lines, mark+rows[i].text)
 		}
+		if m.hasPanel() {
+			id, w := "", m.listWidth()
+			if at >= 0 {
+				id = rows[at].id
+			}
+			lines = append(lines[:len(header)], beside(lines[len(header):], m.panel(id, m.width-w-2, height), w, height)...)
+		} else {
+			for i := len(header); i < len(lines); i++ {
+				lines[i] = ansi.Truncate(lines[i], m.width, "…")
+			}
+		}
 	} else if m.screen == screenForm {
 		lines = append(lines, m.wrapped(m.formLines(), height)...)
 	} else {
@@ -884,9 +926,9 @@ func (m *tui) View() tea.View {
 	for len(lines) < m.height-1 {
 		lines = append(lines, "")
 	}
-	// The line above the keys is free. The note goes there to keep the table whole.
+	// The line above the keys is free, and keeps the table whole.
 	if at := m.height - 2; note != "" && at >= 0 && lines[at] == "" {
-		lines[at] = dim("note: " + note)
+		lines[at] = note
 	}
 	lines = append(lines[:max(0, min(len(lines), m.height-1))], m.footer())
 	for i := range lines {

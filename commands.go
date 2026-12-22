@@ -106,7 +106,9 @@ func cmdDone() {
 	done := endedJobs(rows, func(e acctEntry) bool { return e.State == "COMPLETED" })
 	if len(done) == 0 {
 		fmt.Println("no finished jobs in the last 24 hours")
+		return
 	}
+	fmt.Println(dim(listOpts{}.doneHead()))
 	for _, r := range doneRows(&snapshot{acct: rows}, listOpts{}) {
 		fmt.Println(r.text)
 	}

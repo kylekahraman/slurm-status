@@ -28,7 +28,8 @@ type listOpts struct {
 	filter  string
 	reasons map[string]string // error lines by job ID
 	all     map[string]bool   // sections shown in full
-	width   int               // of the screen, 0 to leave long errors on one line
+	width   int               // of the list, 0 to leave long errors on one line
+	height  int               // lines to fill in the live view
 }
 
 func (o listOpts) match(id, name string) bool {
@@ -36,27 +37,28 @@ func (o listOpts) match(id, name string) bool {
 	return strings.Contains(strings.ToLower(name), f) || strings.Contains(id, f)
 }
 
+// The sections share their columns, so that the eye can go down the screen:
+// job, name, tasks, two times or sizes, and then what matters in that section.
+func (o listOpts) columns(id, name, tasks, a, b, rest string) string {
+	n := o.nameWidth()
+	return strings.TrimRight(fmt.Sprintf("%-8s %-*s %-7s %-10s %-10s %s", id, n, ansi.Truncate(name, n, "…"), tasks, a, b, rest), " ")
+}
+
+// nameWidth gives long names the room that the other columns leave.
+func (o listOpts) nameWidth() int { return min(30, max(18, o.width-85)) }
+
 // jobRows builds the job tables of the dashboard and the live view.
 func jobRows(s *snapshot, o listOpts) []row {
-	var rows []row
-	add := func(section, title string, body []row) {
-		if len(body) == 0 {
-			return
+	type part struct {
+		key, title, head string
+		body             []row
+		jobs, show       int
+	}
+	var parts []*part
+	add := func(key, title, head string, body []row) {
+		if len(body) > 0 {
+			parts = append(parts, &part{key: key, title: title, head: head, body: body, jobs: len(body), show: len(body)})
 		}
-		if len(rows) > 0 {
-			rows = append(rows, row{})
-		}
-		if !o.live {
-			rows = append(append(rows, row{text: dim(title)}), body...)
-			return
-		}
-		mark := "▾ "
-		if o.folded[section] {
-			mark, body = "▸ ", nil
-		} else if o.filter == "" {
-			body = shorten(section, body, o.all[section])
-		}
-		rows = append(append(rows, row{key: "#" + section, text: dim(mark + title)}), body...)
 	}
 
 	var running, queued []row
@@ -65,115 +67,147 @@ func jobRows(s *snapshot, o listOpts) []row {
 			continue
 		}
 		if g.Run > 0 {
-			running = append(running, runningRow(g, o.bars))
+			running = append(running, runningRow(g, o))
 		} else {
-			queued = append(queued, queuedRow(g))
+			queued = append(queued, queuedRow(g, o))
 		}
 	}
-	if n := len(running); n > 0 {
-		head := fmt.Sprintf("%-8s %-18s %-9s %10s %10s ", "JOBID", "NAME", "PARTITION", "ELAPSED", "LEFT")
-		if o.bars {
-			head += fmt.Sprintf("%-5s ", "TIME")
-		}
-		head += fmt.Sprintf(" %-11s ", "MEM")
-		if o.bars {
-			head += fmt.Sprintf("%-5s ", "")
-		}
-		head += fmt.Sprintf("%-7s %s", "CPU", "DETAIL")
-		add("RUNNING", fmt.Sprintf("RUNNING (%d)", n), append([]row{{text: dim(head)}}, running...))
+	mem := fmt.Sprintf("%-11s ", "MEM")
+	if o.bars {
+		mem += strings.Repeat(" ", 6)
 	}
-	if n := len(queued); n > 0 {
-		head := fmt.Sprintf("%-8s %-18s %-9s %8s  %s", "JOBID", "NAME", "PARTITION", "MEM", "WAITING")
-		add("QUEUED", fmt.Sprintf("QUEUED (%d)", n), append([]row{{text: dim(head)}}, queued...))
+	mem += "CPU"
+	if o.width == 0 || o.width >= 90 {
+		mem += "     WHERE"
 	}
-
-	failed, n, tasks := failedRows(s, o)
-	if n > 0 {
-		if o.limit > 0 && n > o.limit { // without reasons, every row is a job
-			failed = append(failed[:o.limit], row{text: dim(fmt.Sprintf("... %d more: slurm f", n-o.limit))})
-		}
-		title := fmt.Sprintf("FAILED, LAST 24 H (%d)", n)
-		if tasks > n {
-			title = fmt.Sprintf("FAILED, LAST 24 H (%d jobs, %d tasks)", n, tasks)
-		}
-		add("FAILED", title, failed)
+	add("RUNNING", fmt.Sprintf("RUNNING (%d)", len(running)), o.columns("JOBID", "NAME", "TASKS", "ELAPSED", "LEFT", mem), running)
+	add("QUEUED", fmt.Sprintf("QUEUED (%d)", len(queued)), o.columns("JOBID", "NAME", "TASKS", "MEM", "PARTITION", "WAITING"), queued)
+	failed, tasks := failedTable(s, o)
+	title := fmt.Sprintf("FAILED, LAST 24 H (%d)", len(failed))
+	if tasks > len(failed) {
+		title = fmt.Sprintf("FAILED, LAST 24 H (%d jobs, %d tasks)", len(failed), tasks)
 	}
+	add("FAILED", title, o.columns("JOBID", "NAME", "TASKS", "ENDED", "ERROR", ""), failed)
 	if o.live {
 		done := doneRows(s, o)
-		add("DONE", fmt.Sprintf("DONE, LAST 24 H (%d)", len(done)), done)
+		add("DONE", fmt.Sprintf("DONE, LAST 24 H (%d)", len(done)), o.doneHead(), done)
+	}
+
+	// Every section shows its first jobs. The lines that are left on the
+	// screen go to the sections that have more, one each in turn.
+	room := o.height
+	for _, p := range parts {
+		if p.key == "FAILED" && o.limit > 0 {
+			p.show = min(p.jobs, o.limit)
+		}
+		if o.live && o.filter == "" && !o.all[p.key] {
+			p.show = min(p.jobs, firstJobs)
+		}
+		room -= 2 // the title and an empty line
+		if !o.folded[p.key] {
+			room -= 1 + p.show
+			if p.show < p.jobs {
+				room--
+			}
+		}
+	}
+	for given := true; o.live && given && room >= 0; {
+		given = false
+		for _, p := range parts {
+			if room >= 0 && p.show < p.jobs && !o.folded[p.key] {
+				p.show++
+				room--
+				given = true
+			}
+		}
+	}
+
+	var rows []row
+	for _, p := range parts {
+		if len(rows) > 0 {
+			rows = append(rows, row{})
+		}
+		head := row{text: dim(p.head)}
+		if !o.live {
+			rows = append(append(rows, row{text: cyan(p.title)}, head), p.body[:p.show]...)
+			if p.show < p.jobs {
+				rows = append(rows, row{text: dim(fmt.Sprintf("... %d more: slurm f", p.jobs-p.show))})
+			}
+			continue
+		}
+		mark := "▾ "
+		if o.folded[p.key] {
+			mark = "▸ "
+		}
+		rows = append(rows, row{key: "#" + p.key, text: cyan(mark + p.title)})
+		if o.folded[p.key] {
+			continue
+		}
+		if p.jobs == p.show+1 {
+			p.show++ // the row for the rest would take as much room
+		}
+		rows = append(append(rows, head), p.body[:p.show]...)
+		if p.show < p.jobs {
+			rows = append(rows, row{key: "+" + p.key, text: yellow(fmt.Sprintf("+ %d more", p.jobs-p.show))})
+		} else if o.all[p.key] && p.jobs > firstJobs+1 {
+			rows = append(rows, row{key: "+" + p.key, text: dim("- show less")})
+		}
 	}
 	return rows
 }
 
 const firstJobs = 5
 
-// shorten cuts a section after its first jobs and adds a row that shows the
-// rest, or hides it again.
-func shorten(section string, body []row, all bool) []row {
-	jobs, end := 0, len(body)
-	for i, r := range body {
-		if jobs == firstJobs && !r.part {
-			end = min(end, i)
-		}
-		if r.id != "" {
-			jobs++
-		}
-	}
-	if jobs <= firstJobs+1 { // the row for the rest would take as much room
-		return body
-	}
-	if all {
-		return append(slices.Clone(body), row{key: "+" + section, text: dim("- show less")})
-	}
-	return append(slices.Clone(body[:end]), row{key: "+" + section, text: yellow(fmt.Sprintf("+ %d more", jobs-firstJobs))})
-}
-
-func runningRow(g *jobGroup, bars bool) row {
+func runningRow(g *jobGroup, o listOpts) row {
 	t := g.Tasks[0]
 	for _, other := range g.Tasks[1:] {
 		if leftSec(other.Left) < leftSec(t.Left) {
 			t = other
 		}
 	}
-	timeBar, memBar := "", ""
-	if bars {
-		spent, left := elapsedSec(t.Elapsed), leftSec(t.Left)
-		timeBar = strings.Repeat(" ", 6)
-		if left < 1<<62 && spent+left > 0 {
-			timeBar = level(spent, spent+left, bar(spent, spent+left, 5)) + " "
-		}
+	memBar := ""
+	if o.bars {
 		memBar = level(g.Usage.RSS, memKib(g.Mem), bar(g.Usage.RSS, memKib(g.Mem), 5)) + " "
 	}
-	detail := t.Node
+	tasks, where := "", t.Node
 	if g.Total > 1 {
-		detail = green(bar(int64(g.Done), int64(g.Total), 8)) + fmt.Sprintf(" %d/%d", g.Done, g.Total)
-		if g.Failed > 0 {
-			detail += " · " + red(fmt.Sprintf("%d failed", g.Failed))
-		}
-		detail += fmt.Sprintf(" · %d run", g.Run)
+		tasks = fmt.Sprintf("%d/%d", g.Done, g.Total)
+		where = fmt.Sprintf("%d running", g.Run)
 		if g.Pend > 0 {
-			detail += fmt.Sprintf(" · %d wait", g.Pend)
+			where += fmt.Sprintf(", %d waiting", g.Pend)
+		}
+		if g.Failed > 0 {
+			where = red(fmt.Sprintf("%d failed", g.Failed)) + ", " + where
 		}
 	}
-	return row{key: "run " + g.Key, id: g.Key, array: g.isArray(), text: fmt.Sprintf("%-8s %-18s %-9s %10s %10s %s %s %s%s %s",
-		g.Key, trunc(g.Name, 18), trunc(g.Part, 9), t.Elapsed, t.Left, timeBar,
-		memField(g.Usage.RSS, g.Mem, 11), memBar, cpuField(g.Usage, g.Sampled > 0, g.Cpus), detail)}
+	text := o.columns(g.Key, g.Name, tasks, t.Elapsed, t.Left, memField(g.Usage.RSS, g.Mem, 11)+" "+memBar+cpuField(g.Usage, g.Sampled > 0, g.Cpus))
+	if o.width == 0 || o.width >= 90 {
+		text += " " + where
+	}
+	if o.width == 0 || ansi.StringWidth(text)+2+len(g.Part) <= o.width {
+		text += "  " + dim(g.Part)
+	}
+	return row{key: "run " + g.Key, id: g.Key, array: g.isArray(), text: text}
 }
 
-func queuedRow(g *jobGroup) row {
-	label := g.Name
-	if g.Range != "" {
-		label += "[" + g.Range + "]"
+// waits says what a queued job is waiting for.
+func (g *jobGroup) waits() string {
+	if g.Dep == "" {
+		return g.Reason
 	}
-	why := g.Reason
-	if g.Dep != "" {
-		why = "after " + strings.TrimSuffix(g.Dep, "_*")
-		if strings.HasSuffix(g.Dep, "_*") {
-			why += " (all tasks)"
-		}
+	why := "after " + strings.TrimSuffix(g.Dep, "_*")
+	if strings.HasSuffix(g.Dep, "_*") {
+		why += " (all tasks)"
 	}
-	return row{key: "run " + g.Key, id: g.Key, array: g.isArray(), text: fmt.Sprintf("%-8s %-18s %-9s %8s  %s",
-		g.Key, trunc(label, 18), trunc(g.Part, 9), g.Mem, why)}
+	return why
+}
+
+func queuedRow(g *jobGroup, o listOpts) row {
+	tasks := ""
+	if g.isArray() {
+		tasks = fmt.Sprint(g.Total)
+	}
+	return row{key: "run " + g.Key, id: g.Key, array: g.isArray(), text: o.columns(g.Key, g.Name, tasks, shortMem(memKib(g.Mem)), trunc(g.Part, 10), g.waits())}
 }
 
 // endedJob sums up the ended tasks of one job or array.
@@ -238,31 +272,29 @@ func (j *endedJob) took() string {
 	return "~" + fmtSec(j.times[len(j.times)/2])
 }
 
+// tasks counts the tasks with the wanted state, of all that ended.
 func (j *endedJob) tasks() string {
 	switch {
 	case !j.array:
 		return ""
 	case j.count < j.total:
-		return fmt.Sprintf("%d of %d", j.count, j.total)
-	case j.count == 1:
-		return "1 task"
+		return fmt.Sprintf("%d/%d", j.count, j.total)
 	}
-	return fmt.Sprintf("%d tasks", j.count)
+	return fmt.Sprint(j.count)
 }
 
 var numberRe = regexp.MustCompile(`[0-9]+(\.[0-9]+)?`)
 
-// failedRows lists the failed jobs with one row per array, and counts the
-// failed tasks behind them. Jobs that failed for the same reason stand
-// together under it; numbers in the message may differ.
-func failedRows(s *snapshot, o listOpts) (rows []row, jobs, tasks int) {
-	type cause struct {
-		reason string
-		jobs   []*endedJob
-		tasks  int
-	}
-	var causes []*cause
-	byText := map[string]*cause{}
+// failCause is one error with the jobs that it stopped.
+type failCause struct {
+	reason string
+	jobs   []*endedJob
+	tasks  int
+}
+
+// failCauses groups the failed jobs by their error, newest first.
+func failCauses(s *snapshot, o listOpts) (causes []*failCause, jobs, tasks int) {
+	byText := map[string]*failCause{}
 	for _, j := range endedJobs(s.acct, func(e acctEntry) bool { return isFailState(e.State) }) {
 		if !o.match(j.key, j.last.Name) {
 			continue
@@ -276,13 +308,40 @@ func failedRows(s *snapshot, o listOpts) (rows []row, jobs, tasks int) {
 		}
 		c := byText[key]
 		if c == nil {
-			c = &cause{reason: text}
+			c = &failCause{reason: text}
 			byText[key] = c
 			causes = append(causes, c)
 		}
 		c.jobs = append(c.jobs, j)
 		c.tasks += j.count
 	}
+	return causes, jobs, tasks
+}
+
+// failedTable lists the failed jobs with one line each. Jobs with the same
+// error stand together, and only the first one repeats it.
+func failedTable(s *snapshot, o listOpts) (rows []row, tasks int) {
+	causes, _, tasks := failCauses(s, o)
+	for _, c := range causes {
+		for i, j := range c.jobs {
+			text := dim("same error")
+			if i == 0 {
+				text = red(c.reason)
+			}
+			rows = append(rows, row{key: "fail " + j.key, id: j.key, array: j.array, text: o.columns(j.key, j.last.Name, j.tasks(), endTime(j.last.End), "", "")})
+			at := len(o.columns("", "", "", "", "x", "")) - 1
+			r := &rows[len(rows)-1]
+			r.text += strings.Repeat(" ", max(1, at-ansi.StringWidth(r.text))) + text
+		}
+	}
+	return rows, tasks
+}
+
+// failedRows lists the failed jobs with one row per array, and counts the
+// failed tasks behind them. Jobs that failed for the same reason stand
+// together under it; numbers in the message may differ.
+func failedRows(s *snapshot, o listOpts) (rows []row, jobs, tasks int) {
+	causes, jobs, tasks := failCauses(s, o)
 	for _, c := range causes {
 		shared := len(c.jobs) > 1
 		if shared {
@@ -357,10 +416,20 @@ func doneRows(s *snapshot, o listOpts) []row {
 		if elsewhere[j.key] || !o.match(j.key, j.last.Name) {
 			continue
 		}
-		rows = append(rows, row{key: "done " + j.key, id: j.key, array: j.array, text: fmt.Sprintf("%-8s %-18s %-10s %-9s  %s  %s",
-			j.key, trunc(j.last.Name, 18), j.tasks(), endTime(j.last.End), green(fmt.Sprintf("%-10s", j.took())), usedMem(j.peak))})
+		mem := ""
+		if e := j.peak; e.RSS > 0 {
+			mem = memField(e.RSS, e.reqMem(), 11)
+			if o.bars {
+				mem += " " + level(e.RSS, memKib(e.reqMem()), bar(e.RSS, memKib(e.reqMem()), 5))
+			}
+		}
+		rows = append(rows, row{key: "done " + j.key, id: j.key, array: j.array, text: o.columns(j.key, j.last.Name, j.tasks(), endTime(j.last.End), j.took(), mem)})
 	}
 	return rows
+}
+
+func (o listOpts) doneHead() string {
+	return o.columns("JOBID", "NAME", "TASKS", "ENDED", "TOOK", "MEM")
 }
 
 // usedMem compares the peak memory of an ended job with its request.
@@ -368,7 +437,24 @@ func usedMem(e acctEntry) string {
 	if e.RSS == 0 {
 		return ""
 	}
-	return level(e.RSS, memKib(e.reqMem()), "used "+hbytes(e.RSS)+" of "+e.reqMem())
+	return level(e.RSS, memKib(e.reqMem()), "used "+shortMem(e.RSS)+" of "+shortMem(memKib(e.reqMem())))
+}
+
+// shortMem keeps sizes to five characters, whatever unit was asked for.
+func shortMem(kib int64) string {
+	if kib >= 100<<20 && kib < 1<<30 {
+		return fmt.Sprintf("%dG", (kib+1<<19)>>20)
+	}
+	text := hbytes(kib)
+	if text == "" {
+		return "?"
+	}
+	return strings.Replace(text, ".0", "", 1)
+}
+
+// memText is used and requested memory with a bar.
+func memText(rss, req int64, width int) string {
+	return level(rss, req, bar(rss, req, width)+"  "+shortMem(rss)+" of "+shortMem(req))
 }
 
 // bar draws a part of a whole in eighths of a character cell.

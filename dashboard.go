@@ -152,11 +152,7 @@ func headerLines(s *snapshot) []string {
 
 // memField colours used/requested memory by how close the job is to its limit.
 func memField(rss int64, req string, width int) string {
-	used := hbytes(rss)
-	if used == "" {
-		used = "?"
-	}
-	return level(rss, memKib(req), fmt.Sprintf("%-*s", width, used+"/"+req))
+	return level(rss, memKib(req), fmt.Sprintf("%-*s", width, shortMem(rss)+"/"+shortMem(memKib(req))))
 }
 
 func cpuField(u usage, sampled bool, cpus int) string {

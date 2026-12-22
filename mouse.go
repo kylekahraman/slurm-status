@@ -21,6 +21,9 @@ func (m *tui) click(msg tea.Mouse) tea.Cmd {
 		return m.key("esc")
 	}
 	line := msg.Y - len(m.header())
+	if m.hasPanel() && msg.X >= m.listWidth() {
+		return nil
+	}
 	if msg.Button != tea.MouseLeft || line < 0 || line >= m.bodyHeight() {
 		return nil
 	}

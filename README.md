@@ -86,14 +86,14 @@ running arrays, and failed of all that ended for failed ones.
 | `<`, `>`, `=` | make the list smaller, larger, or normal; or drag the line |
 | `/` | show only jobs whose name or ID contains a text; `esc` clears it |
 | `enter` | open an array's tasks, or the log of a single job |
-| `s` | on the task screen: sort by time, slowest first |
+| `s` | on the task screen: slowest tasks first |
 | `l` | follow the log; `up` scrolls back, `G` follows again |
 | `y`, `i`, `u` | `slurm why`, `slurm io` or `slurm eff` for the selected job |
 | `x` | cancel the job, array or task, after a `y` |
-| `n` | put a new job together; left/right change memory, time, CPUs and partition |
+| `n` | put a new job together; see [Submit and rerun](#submit-and-rerun) |
 | `f` | nodes and partitions; the panel shows who runs what on a node |
 | `S` | shell on a compute node, in the default partition |
-| `?` | all keys |
+| `?` | all keys, in a pop-up |
 | `R` | run the failed tasks again, after a `y`; needs `slurm run` |
 | `r`, `p` | refresh now, pause |
 | `m` | turn the mouse off to select text, or on again |
@@ -101,6 +101,9 @@ running arrays, and failed of all that ended for failed ones.
 
 The mouse works too: click a job to select it and once more to open it, click a
 section title to fold it, scroll with the wheel, and go back with a right click.
+The parts of the top bar jump to a section, the nodes or the disk space. The
+hints in the last line and the buttons of a question can be clicked, and a click
+on the log at the right opens it in full. `y`, `i`, `u` and `?` open a pop-up that `esc` or a click outside closes.
 Most terminals still select text while `shift` or `option` is held.
 
 The log view follows the end of the log, and its title says when the job last
@@ -128,7 +131,10 @@ same error stand together under it. For an array
 this is the error of the task that failed last. When a job leaves the queue, the
 bottom line says so and the terminal bell rings.
 
-The task screen of an array shows each task's subject and time. The subject is
+The task screen of an array groups the tasks by state and shows the subject,
+time, memory and, for running tasks, CPU use and node of each. An overview below
+sums up the array, and on a section title the panel lists the longest tasks and
+those with the most memory. The subject is
 the first `sub-...` label, or a code such as `ml160216`, at the start of the
 task's log. The estimate of the time to go assumes that the other tasks take the
 median time.
@@ -150,12 +156,16 @@ slurm rerun 198437_11     # only this task
 ```
 
 Without arguments, `slurm run` opens a form, as does `n` in the live view.
-Choose a script of the project or an earlier submission, then change array,
-memory, time or arguments. Empty fields keep the value of the script. The form
-shows the exact command, and submits only after a `y`. An earlier submission
-keeps its environment. Below the command it compares the job with the rules of
+Choose a script of the project or an earlier submission. Memory, time, CPUs and
+partition are rows of values: click one, step with left/right, or type your own.
+White values come from the script, yellow ones are your change, and `ctrl+u`
+undoes it. The form shows what finished tasks of the same name needed in the last
+24 hours, and `ctrl+l` asks for that with some to spare. It shows the exact
+command, and submits only after a `y`. An earlier submission
+keeps its environment. `CAN IT RUN?` compares the job with the rules of
 the partition: time, memory, node size, array index and the limits per person.
-Slurm may accept a job that breaks them and never start it. Arguments may be quoted, but variables are not expanded.
+Slurm may accept a job that breaks them and never start it. If another
+partition takes the job as it is, `ctrl+f` chooses it. Arguments may be quoted, but variables are not expanded.
 
 Slurm 20.11 keeps neither the command nor the environment of a job, so
 `slurm run` saves both, with the directory, in

@@ -43,7 +43,8 @@ func (m *tui) openPlace(id string) tea.Cmd {
 	if kind == "node" {
 		return m.openText(name, "node", nodeOutput)
 	}
-	c, width := m.cluster, m.width
+	c := m.cluster
+	width, _ := m.popRoom()
 	return m.openText(name, "partition", func(name string) (string, error) {
 		return strings.Join(c.partitionPanel(name, width)[1:], "\n"), nil
 	})

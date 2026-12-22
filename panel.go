@@ -165,6 +165,7 @@ func peekEntry(s *snapshot, id string) (best acctEntry, ok bool) {
 
 // panel describes the selected job in the given room.
 func (m *tui) panel(id string, width, height int) []string {
+	m.logRow = -1
 	if id == "" {
 		return nil
 	}
@@ -281,6 +282,7 @@ func (m *tui) panel(id string, width, height int) []string {
 		if m.sideAt > 0 {
 			where += yellow(fmt.Sprintf("  %d lines below, J goes down", m.sideAt))
 		}
+		m.logRow = len(out) + 1
 		title("LOG OF " + p.task + "  " + where)
 		for _, l := range p.log[max(0, end-room):end] {
 			l = ansi.Truncate(l, width, "…")

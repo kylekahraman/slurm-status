@@ -1,14 +1,18 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 // A task's subject: a BIDS label, else a bare code such as ml160216.
@@ -47,6 +51,7 @@ type taskOpts struct {
 	subjects map[string]string
 	width    int  // of the list, 0 to leave long errors on one line
 	short    bool // cut long errors, the panel shows them
+	folded   map[string]bool
 }
 
 type taskItem struct {
@@ -96,10 +101,22 @@ func arrayTasks(s *snapshot, key string) (items []taskItem, g *jobGroup) {
 	return items, g
 }
 
-// taskRows lists the tasks of one array: failures, then running, waiting and
-// ended ones, or the slowest first.
+// columns are the same for all tasks. The ID of the array is in the title of
+// the screen, so a task only shows its number.
+func (o taskOpts) columns(num, subject, state, took, mem, at, rest string) string {
+	if o.slowest {
+		subject = fmt.Sprintf("%-12s %-10s", trunc(subject, 12), state)
+	}
+	return strings.TrimRight(fmt.Sprintf("%-8s %-12s %9s  %s%s  %s%s  %s", trunc(num, 8), trunc(subject, 24), took,
+		mem, strings.Repeat(" ", max(0, 16-ansi.StringWidth(mem))), at, strings.Repeat(" ", max(0, 9-ansi.StringWidth(at))), rest), " ")
+}
+
+// taskRows lists the tasks of one array by state, or the slowest first.
 func taskRows(s *snapshot, key string, o taskOpts) []row {
 	items, g := arrayTasks(s, key)
+	if len(items) == 0 {
+		return []row{{text: dim("loading...")}}
+	}
 	sort.Slice(items, func(i, j int) bool {
 		a, b := items[i], items[j]
 		if o.slowest && a.secs != b.secs {
@@ -110,51 +127,116 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 		}
 		return a.num < b.num
 	})
-	longest := int64(0)
+	median := medianTime(items)
+	count := map[int]int{}
 	for _, it := range items {
-		longest = max(longest, it.secs)
+		n := 1
+		if _, spec, ok := strings.Cut(it.ID, "_["); ok {
+			n = max(1, parseRangeSize(strings.SplitN(strings.TrimSuffix(spec, "]"), "%", 2)[0]))
+		}
+		count[it.rank] += n
 	}
-	rows := []row{{text: dim(fmt.Sprintf("%-14s %-12s %-10s %9s %-10s  %s", "TASK", "SUBJECT", "STATE", "TIME", "VS LONGEST", "DETAIL"))}}
-	if len(items) == 0 {
-		return append(rows, row{text: dim("loading...")})
-	}
-	above := ""
+	names := []string{"FAILED", "RUNNING", "WAITING", "DONE"}
+	last := [][2]string{{"ENDED", "ERROR"}, {"CPU", "NODE"}, {"", "WAITING FOR"}, {"ENDED", ""}}
+	var rows []row
+	section, above := "", ""
 	for _, it := range items {
+		title, heads := fmt.Sprintf("%s (%d)", names[it.rank], count[it.rank]), last[it.rank]
+		name := names[it.rank]
+		if o.slowest {
+			name, title, heads = "ALL", "ALL TASKS, SLOWEST FIRST", [2]string{"ENDED", ""}
+		}
+		if name != section {
+			if section != "" {
+				rows = append(rows, row{})
+			}
+			section = name
+			mark := "▾ "
+			if o.folded[name] {
+				mark = "▸ "
+			}
+			rows = append(rows, row{key: "#" + name, text: cyan(mark + title)})
+			if !o.folded[name] {
+				rows = append(rows, row{text: dim(o.columns("TASK", "SUBJECT", "STATE", "TIME", "MEM USED/ASKED", heads[0], heads[1]))})
+			}
+		}
+		if o.folded[name] {
+			continue
+		}
+		_, num, _ := strings.Cut(it.ID, "_")
+		num = strings.Trim(num, "[]")
 		subject := o.subjects[it.ID]
 		if subject == "" {
 			subject = "-"
 		}
-		state := fmt.Sprintf("%-10s", trunc(it.State, 10))
-		took := fmt.Sprintf("%9s %s", fmtSec(it.secs), bar(it.secs, longest, 10))
-		detail := ""
+		state := strings.ToLower(it.State)
+		took := fmtSec(it.secs)
+		mem, at, rest := "", endTime(it.End), ""
+		if it.RSS > 0 {
+			mem = memField(it.RSS, it.reqMem(), 11) + " " + usedShare(it.RSS, memKib(it.reqMem()))
+		}
 		var more []row
 		switch {
 		case it.rank == 0:
-			state = red(state)
-			detail = fmt.Sprintf("%-9s  ", endTime(it.End))
 			if text := shortReason(it.acctEntry, o.reasons); text == above {
-				detail += dim("same error")
+				rest = dim("same error")
 			} else {
-				detail, more = wrapReason(detail, text, 50, o.width)
 				above = text
 				if o.short {
-					detail, more = fmt.Sprintf("%-9s  ", endTime(it.End))+red(text), nil
+					rest = red(text)
+				} else {
+					var head string
+					before := strings.Repeat(" ", ansi.StringWidth(o.columns("", "", "", "", "", "", "x"))-1)
+					head, more = wrapReason(before, text, 0, o.width)
+					rest = strings.TrimPrefix(head, before)
 				}
 			}
 		case it.live != nil && g != nil:
 			u, ok := s.usage[it.live.Raw]
-			state = green(state)
-			detail = memField(u.RSS, g.Mem, 11) + " " + cpuField(u, ok, g.Cpus) + " " + it.live.Left + " left  " + it.live.Node
-		case it.State == "PENDING":
-			state, took = yellow(state), strings.Repeat(" ", 20)
+			mem = memField(u.RSS, g.Mem, 11) + " " + level(u.RSS, memKib(g.Mem), usedShare(u.RSS, memKib(g.Mem)))
+			at, rest = strings.TrimSpace(ansi.Strip(cpuField(u, ok, g.Cpus))), it.live.Node
+			if left := leftSec(it.live.Left); left < 1<<62 && it.secs+left > 0 && it.secs*100/(it.secs+left) >= 75 {
+				rest += "  " + level(it.secs, it.secs+left, it.live.Left+" until the time limit")
+			}
+			if o.slowest {
+				at = ""
+			}
+		case it.rank == 2:
+			took, at, subject = "", "", ""
+			if g != nil {
+				rest = g.waits()
+			}
 		default:
-			state, detail = dim(state), fmt.Sprintf("%-9s  ", endTime(it.End))+usedMem(it.acctEntry)
+			if it.State != "COMPLETED" {
+				rest = yellow(state)
+			} else if median > 0 && it.secs*2 >= median*3 {
+				rest = yellow(fmt.Sprintf("%.1f times the median", float64(it.secs)/float64(median)))
+			}
 		}
-		rows = append(rows, row{key: it.ID, id: it.ID, text: fmt.Sprintf("%-14s %-12s %s %s  %s",
-			trunc(it.ID, 14), trunc(subject, 12), state, took, detail)})
+		rows = append(rows, row{key: it.ID, id: it.ID, text: o.columns(num, subject, trunc(state, 10), took, mem, at, rest)})
 		rows = append(rows, more...)
 	}
 	return rows
+}
+
+// taskName is short where the array is named already.
+func taskName(id string) string {
+	_, num, _ := strings.Cut(id, "_")
+	return "task " + num
+}
+
+// medianTime of the tasks that completed, 0 before there are three.
+func medianTime(items []taskItem) int64 {
+	var secs []int64
+	for _, it := range items {
+		if it.State == "COMPLETED" {
+			secs = append(secs, it.secs)
+		}
+	}
+	if len(secs) < 3 {
+		return 0
+	}
+	return median(secs)
 }
 
 // taskSummary compares the times of the successful tasks and estimates when
@@ -174,7 +256,7 @@ func taskSummary(s *snapshot, key string, subjects map[string]string) string {
 	name := func(it taskItem) string {
 		who := subjects[it.ID]
 		if who == "" {
-			who = it.ID
+			who = taskName(it.ID)
 		}
 		return fmtSec(it.secs) + " (" + who + ")"
 	}
@@ -223,7 +305,116 @@ func cmdTasks(id string) error {
 		fmt.Println(line)
 	}
 	for _, r := range taskRows(s, key, o) {
-		fmt.Println(r.text)
+		if r.key != "#ALL" {
+			fmt.Println(r.text)
+		}
 	}
 	return nil
+}
+
+// overview sums up the array on screen.
+func (m *tui) overview(width int) []string {
+	items, g := arrayTasks(m.snap, m.array)
+	if len(items) == 0 {
+		return nil
+	}
+	who := func(it taskItem) string { return cmp.Or(m.subjects[it.ID], taskName(it.ID)) }
+	out := []string{cyan("OVERVIEW")}
+	add := func(label, value string) {
+		out = append(out, ansi.Truncate(dim(fmt.Sprintf("%-9s", label))+value, width, "…"))
+	}
+	const wide = 24
+	done, failed, waiting := 0, 0, 0
+	if g != nil {
+		waiting = g.Pend
+	}
+	var low, high taskItem
+	var cores float64
+	req, running, sampled := int64(0), 0, 0
+	nodes := map[string]int{}
+	left := int64(1 << 62)
+	for _, it := range items {
+		rss := it.RSS
+		switch {
+		case it.State == "COMPLETED":
+			done++
+		case it.rank == 0:
+			failed++
+		case it.live != nil:
+			running++
+			nodes[it.live.Node]++
+			left = min(left, leftSec(it.live.Left))
+			if u, ok := m.snap.usage[it.live.Raw]; ok {
+				rss = u.RSS
+				cores += u.Cores
+				sampled++
+			}
+		}
+		if rss > 0 {
+			it.RSS = rss
+			if low.RSS == 0 || rss < low.RSS {
+				low = it
+			}
+			if rss > high.RSS {
+				high = it
+			}
+		}
+		req = max(req, memKib(it.reqMem()))
+	}
+	all := done + failed + running + waiting
+	text := share(int64(done), int64(all), wide) + fmt.Sprintf("  %d of %d", done, all)
+	for _, x := range []struct {
+		n     int
+		word  string
+		paint func(string) string
+	}{{running, "running", green}, {waiting, "waiting", dim}, {failed, "failed", red}} {
+		if x.n > 0 {
+			text += ", " + x.paint(fmt.Sprintf("%d %s", x.n, x.word))
+		}
+	}
+	add("done", text)
+	if g != nil {
+		req = max(req, memKib(g.Mem))
+	}
+	if high.RSS > 0 {
+		add("memory", memText(high.RSS, req, wide)+dim(fmt.Sprintf("  most: %s, least: %s with %s", who(high), who(low), shortMem(low.RSS))))
+	}
+	if sampled > 0 && g != nil {
+		cpus := max(1, g.Cpus) * sampled
+		add("cpu", share(int64(cores*100), int64(cpus)*100, wide)+fmt.Sprintf("  %.1f of %s busy", cores, plural(cpus, "CPU")))
+	}
+	if left < 1<<62 {
+		add("limit", fmtSec(left)+" until the first task hits its time limit")
+	}
+	if len(nodes) > 0 {
+		names := slices.Sorted(maps.Keys(nodes))
+		for i, n := range names {
+			names[i] = fmt.Sprintf("%s: %d", n, nodes[n])
+		}
+		add("nodes", strings.Join(names, "  "))
+	}
+	return out
+}
+
+// extremes names the tasks that stand out, for the title of a section.
+func (m *tui) extremes(width int) []string {
+	items, _ := arrayTasks(m.snap, m.array)
+	for i := range items {
+		if t := items[i].live; t != nil {
+			items[i].RSS = m.snap.usage[t.Raw].RSS
+		}
+	}
+	out := []string{yellow("TASKS THAT STAND OUT")}
+	list := func(title string, value func(taskItem) int64, show func(int64) string) {
+		sort.SliceStable(items, func(a, b int) bool { return value(items[a]) > value(items[b]) })
+		out = append(out, "", cyan(title))
+		for _, it := range items[:min(10, len(items))] {
+			if v := value(it); v > 0 {
+				out = append(out, ansi.Truncate(fmt.Sprintf("%-14s %-12s %s %8s", taskName(it.ID), trunc(m.subjects[it.ID], 12), bar(v, value(items[0]), 20), show(v)), width, "…"))
+			}
+		}
+	}
+	list("LONGEST", func(it taskItem) int64 { return it.secs }, fmtSec)
+	list("MOST MEMORY", func(it taskItem) int64 { return it.RSS }, shortMem)
+	return out
 }

@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 const wheelStep = 3
@@ -20,8 +21,19 @@ func (m *tui) resize(percent int) { m.split = min(75, max(25, percent)) }
 // click selects the line under the pointer. A click on the selected job opens
 // it, a click on a section title folds it, and a right click goes back.
 func (m *tui) click(msg tea.Mouse) tea.Cmd {
+	word := m.wordAt(msg.X, msg.Y)
 	if m.ask != nil || m.confirm != "" {
-		return nil // only a key may answer a question
+		// Only a button answers a question, not a click somewhere else.
+		if msg.Button == tea.MouseLeft && m.box.has(msg.X, msg.Y) && (word == "y yes" || word == "n no") {
+			return m.key(word[:1])
+		}
+		return nil
+	}
+	if m.screen == screenText {
+		if msg.Button == tea.MouseRight || !m.box.has(msg.X, msg.Y) {
+			return m.key("esc")
+		}
+		return nil
 	}
 	if msg.Button == tea.MouseRight {
 		if m.screen == screenJobs {
@@ -29,25 +41,34 @@ func (m *tui) click(msg tea.Mouse) tea.Cmd {
 		}
 		return m.key("esc")
 	}
+	if msg.Button == tea.MouseLeft && msg.Y < len(m.header()) {
+		return m.clickTop(word)
+	}
+	if msg.Button == tea.MouseLeft && msg.Y == m.height-1 {
+		return m.clickHint(word)
+	}
 	line := msg.Y - len(m.header())
 	if m.hasPanel() && msg.X >= m.listWidth()-1 {
 		m.dragging = msg.Button == tea.MouseLeft && msg.X <= m.listWidth()+1
+		if log := msg.Y - len(m.header()) - m.logRow; !m.dragging && msg.Button == tea.MouseLeft && m.logRow >= 0 && log >= 0 && msg.Y < m.height-2 {
+			return m.openLog(m.peeks[m.peekID].task)
+		}
 		return nil
 	}
 	if msg.Button != tea.MouseLeft || line < 0 || line >= m.bodyHeight() {
 		return nil
 	}
 	if m.screen == screenForm {
-		if line < len(m.form.fields) {
-			m.form.at = line
-		}
-		return nil
+		return m.clickForm(line, word)
 	}
 	if !m.isList() {
 		return nil
 	}
 	rows := m.rows()
 	at := m.top[m.screen] + line
+	if at < len(rows) && m.screen == screenTasks && strings.HasPrefix(ansi.Strip(rows[at].text), "TASK ") {
+		return m.key("s")
+	}
 	if at >= len(rows) || rows[at].key == "" {
 		return nil
 	}

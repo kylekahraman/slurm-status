@@ -34,6 +34,11 @@ func (m *tui) target() string {
 			return "section " + section
 		}
 		return r.id
+	case screenTasks:
+		if r := m.selected(); r.id != "" || r.key == "" {
+			return r.id
+		}
+		return "array " + m.array
 	}
 	return m.selected().id
 }
@@ -48,6 +53,7 @@ func (t template) path() string {
 // side fills the panel. Text that does not fit can be scrolled: the log from
 // its end, everything else from its start.
 func (m *tui) side(width, height int) []string {
+	m.logRow = -1
 	target := m.target()
 	kind, name, _ := strings.Cut(target, " ")
 	var out []string
@@ -56,6 +62,8 @@ func (m *tui) side(width, height int) []string {
 		return nil
 	case "section":
 		out = m.sectionPanel(name, width)
+	case "array":
+		out = m.extremes(width)
 	case "part":
 		if m.cluster != nil {
 			out = m.cluster.partitionPanel(name, width)

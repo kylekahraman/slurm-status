@@ -8,6 +8,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // fakeClient puts a shell script named like a Slurm client first on PATH.
@@ -138,17 +139,17 @@ func TestTUI(t *testing.T) {
 		t.Fatal("cancelled without a yes")
 	}
 	run(m.key("enter"))
-	if m.screen != screenTasks || !strings.Contains(view(), "> 100_32") {
+	if m.screen != screenTasks || !strings.Contains(view(), "> 32 ") {
 		t.Fatalf("task screen must start with the failed task:\n%s", view())
 	}
-	run(m.key("j"))
+	run(m.key("tab"))
 	run(m.key("x"))
 	run(m.key("y"))
 	if data, _ := os.ReadFile(os.Getenv("CANCEL_LOG")); string(data) != "100_1\n" {
 		t.Errorf("cancelled %q, want 100_1", data)
 	}
 	run(m.key("s"))
-	if !strings.Contains(view(), "> 100_1 ") {
+	if !strings.Contains(view(), "> 1 ") {
 		t.Errorf("s must put the slowest task first:\n%s", view())
 	}
 	run(m.key("esc"))
@@ -218,7 +219,7 @@ func TestReqMemPerCPU(t *testing.T) {
 }
 
 func TestBar(t *testing.T) {
-	for part, want := range map[int64]string{0: "░░░░", 50: "██░░", 99: "███▉", 100: "████", 200: "████"} {
+	for part, want := range map[int64]string{0: "────", 1: "━───", 50: "━━──", 100: "━━━━", 200: "━━━━"} {
 		if got := bar(part, 100, 4); got != want {
 			t.Errorf("%d: got %s, want %s", part, got, want)
 		}
@@ -247,7 +248,7 @@ func TestSubjectsAndTimes(t *testing.T) {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 	rows := taskRows(s, "7", taskOpts{slowest: true, subjects: names})
-	if rows[1].id != "7_2" || rows[2].id != "7_5" || !strings.Contains(rows[1].text, "ml160216") {
+	if rows[2].id != "7_2" || rows[3].id != "7_5" || !strings.Contains(rows[2].text, "ml160216") {
 		t.Errorf("slowest first: %+v", rows)
 	}
 }
@@ -416,20 +417,41 @@ func TestBuilder(t *testing.T) {
 		t.Fatalf("script list:\n%s", view)
 	}
 	run(m.key("enter"))
-	if view := m.View().Content; !strings.Contains(view, "script: 12G") {
+	if view := m.View().Content; !strings.Contains(view, " 12G ") || m.form.setting("mem") != "12G" {
 		t.Fatalf("form must show the values of the script:\n%s", view)
 	}
-	for _, k := range []string{"1", "-", "3", "enter", "8", "G"} {
+	click := func(text string) {
+		t.Helper()
+		for y, line := range strings.Split(ansi.Strip(m.View().Content), "\n") {
+			if before, _, ok := strings.Cut(line, text); ok {
+				run(m.click(tea.Mouse{Button: tea.MouseLeft, X: ansi.StringWidth(before), Y: y}))
+				return
+			}
+		}
+		t.Fatalf("%q is not on screen:\n%s", text, m.View().Content)
+	}
+	click("24G")
+	if m.form.setting("mem") != "24G" {
+		t.Errorf("a click must choose the value, got %s", m.form.setting("mem"))
+	}
+	run(m.key("left"))
+	for _, k := range []string{"8", "G"} { // typing replaces what was chosen
 		run(m.key(k))
 	}
-	run(m.click(tea.Mouse{Button: tea.MouseLeft, Y: len(m.header()) + 6}))
-	for _, k := range []string{"'", "a", "space", "b", "'", "enter"} {
+	click("Array")
+	for _, k := range []string{"1", "-", "3"} {
 		run(m.key(k))
 	}
-	if _, err := os.Stat(log); err == nil {
+	click("Arguments")
+	for _, k := range []string{"'", "a", "space", "b", "'"} {
+		run(m.key(k))
+	}
+	click("Submit")
+	click("Folder") // beside the question
+	if _, err := os.Stat(log); err == nil || m.ask == nil {
 		t.Fatal("submitted without a yes")
 	}
-	run(m.key("y"))
+	click("y yes")
 	data, _ := os.ReadFile(log)
 	if got := strings.ReplaceAll(string(data), "\n", ""); got != "[--parsable][--array=1-3][--mem=8G][cluster/slurm/job.sh][a b]" {
 		t.Errorf("submitted %s", got)

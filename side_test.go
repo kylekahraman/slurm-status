@@ -69,7 +69,7 @@ func TestPanelScrollsAndResizes(t *testing.T) {
 	}
 
 	from := m.listWidth()
-	m.click(tea.Mouse{Button: tea.MouseLeft, X: from})
+	m.click(tea.Mouse{Button: tea.MouseLeft, X: from, Y: 5})
 	m.drag(130)
 	m.Update(tea.MouseReleaseMsg{})
 	m.drag(60)

@@ -482,17 +482,17 @@ func memText(rss, req int64, width int) string {
 	return level(rss, req, share(rss, req, width)+"  "+shortMem(rss)+" used of "+shortMem(req))
 }
 
-// bar draws a part of a whole in eighths of a character cell.
+// bar draws a part of a whole as a line: heavy for the part, light for the
+// rest. Unlike blocks, bars in lines below each other stay apart.
 func bar(part, whole int64, width int) string {
 	if whole <= 0 {
-		return strings.Repeat("░", width)
+		return strings.Repeat("─", width)
 	}
-	eighths := int(min(max(0, part), whole) * int64(width) * 8 / whole)
-	out := strings.Repeat("█", eighths/8)
-	if rest := eighths % 8; rest > 0 {
-		out += string([]rune("▏▎▍▌▋▊▉")[rest-1])
+	n := int((min(max(0, part), whole)*int64(width) + whole/2) / whole)
+	if n == 0 && part > 0 {
+		n = 1
 	}
-	return out + strings.Repeat("░", width-len([]rune(out)))
+	return strings.Repeat("━", n) + strings.Repeat("─", width-n)
 }
 
 // level colours a text by how close a value is to its limit.

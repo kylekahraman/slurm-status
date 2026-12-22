@@ -14,6 +14,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // template is something the builder can start from: a script in a project, or
@@ -21,6 +22,7 @@ import (
 type template struct {
 	dir, script string
 	old         *submission // nil for a plain script
+	asks        string      // memory, time, CPUs and partition for the list
 }
 
 // scriptDirs are the places in a project where job scripts usually are.
@@ -64,6 +66,11 @@ func findTemplates(projects []string) []template {
 				}
 			}
 		}
+	}
+	for i := range list {
+		f := newForm(list[i])
+		time := f.fields[fieldTime]
+		list[i].asks = fmt.Sprintf("%-8s %-9s %-5s %-11s %s", f.setting("mem"), time.shown(f.setting("time")), f.setting("cpus-per-task"), f.setting("partition"), f.setting("array"))
 	}
 	return list
 }
@@ -141,6 +148,7 @@ type field struct {
 	hint               string
 	value              string
 	fromScript         string
+	fresh              bool // typing replaces the value
 }
 
 // form is the job that is being put together.
@@ -152,12 +160,12 @@ type form struct {
 }
 
 func newForm(t template) *form {
-	f := &form{from: t, fields: []field{
+	f := &form{from: t, at: fieldMem, fields: []field{
 		{label: "Array", long: "array", short: "a", hint: "such as 1-29 or 1-29%8"},
-		{label: "Memory", long: "mem", short: "", hint: "left/right to change"},
-		{label: "Time", long: "time", short: "t", hint: "left/right to change"},
-		{label: "CPUs", long: "cpus-per-task", short: "c", hint: "left/right to change"},
-		{label: "Partition", long: "partition", short: "p", hint: "left/right to choose"},
+		{label: "Memory", long: "mem", short: "", fresh: true},
+		{label: "Time", long: "time", short: "t"},
+		{label: "CPUs", long: "cpus-per-task", short: "c"},
+		{label: "Partition", long: "partition", short: "p"},
 		{label: "Job name", long: "job-name", short: "J"},
 		{label: "Arguments", hint: "for the script itself"},
 	}}
@@ -253,11 +261,13 @@ func (m *tui) pickRows() []row {
 	var rows []row
 	title := ""
 	for i, t := range m.templates {
-		head, text := "SCRIPTS IN "+t.dir, t.script
+		head, script := "SCRIPTS IN "+t.dir, t.script
 		if t.old != nil {
 			head = "SUBMITTED BEFORE"
-			text = fmt.Sprintf("%-10s %s", t.old.Time.Format("Mon 15:04"), strings.TrimPrefix(commandLine(t.old.Args), "sbatch "))
+			_, rest := parseSbatch(t.old.Args)
+			script = t.old.Time.Format("Mon 15:04") + "  " + strings.Join(rest, " ")
 		}
+		text := strings.TrimRight(fmt.Sprintf("%-44s %s", ansi.Truncate(script, 44, "…"), t.asks), " ")
 		if !strings.Contains(strings.ToLower(text), strings.ToLower(m.filter)) {
 			continue
 		}
@@ -265,7 +275,7 @@ func (m *tui) pickRows() []row {
 			if title != "" {
 				rows = append(rows, row{})
 			}
-			rows = append(rows, row{text: dim(head)})
+			rows = append(rows, row{text: cyan(head)}, row{text: dim(fmt.Sprintf("%-44s %-8s %-9s %-5s %-11s %s", "SCRIPT", "MEM", "TIME", "CPUS", "PARTITION", "ARRAY"))})
 			title = head
 		}
 		key := fmt.Sprint(i)
@@ -280,85 +290,6 @@ func (m *tui) pickRows() []row {
 	return rows
 }
 
-func (m *tui) formLines() []string {
-	f := m.form
-	env := "this shell"
-	if f.from.old != nil {
-		env = "saved with " + f.from.old.ID
-	}
-	lines := make([]string, 0, len(f.fields)+6)
-	for i, x := range f.fields {
-		mark, cursor := "  ", ""
-		if i == f.at {
-			mark, cursor = yellow("> "), yellow("_")
-		}
-		note := x.hint
-		if x.fromScript != "" {
-			note = "script: " + x.fromScript
-		}
-		if note != "" {
-			note = "   " + dim(note)
-		}
-		if x.value != "" && x.fromScript == "" {
-			note = ""
-		}
-		lines = append(lines, fmt.Sprintf("%s%-10s %s%s%s", mark, x.label, x.value, cursor, note))
-	}
-	lines = append(lines, "", dim("folder ")+f.from.dir, dim("environment ")+env)
-	args, err := f.args()
-	if err != nil {
-		return append(lines, red(err.Error()))
-	}
-	lines = append(lines, green(commandLine(args)))
-	if m.cluster == nil {
-		return lines
-	}
-	return append(append(lines, ""), f.checks(m.cluster)...)
-}
-
-func (m *tui) keyForm(k string) tea.Cmd {
-	f := m.form
-	x := &f.fields[f.at]
-	switch k {
-	case "esc":
-		m.screen = screenPick
-	case "up", "shift+tab":
-		f.at = max(0, f.at-1)
-	case "down", "tab":
-		f.at = min(len(f.fields)-1, f.at+1)
-	case "enter", "ctrl+s":
-		if k == "enter" && f.at < len(f.fields)-1 {
-			f.at++
-			return nil
-		}
-		args, err := f.args()
-		if err != nil {
-			m.notice = red(err.Error())
-			return nil
-		}
-		dir, env := f.from.dir, f.environ()
-		m.ask = &question{"submit " + f.from.script + "?", func() tea.Msg {
-			id, err := submitAndSave(dir, args, env)
-			return submittedMsg{id, err}
-		}}
-	case "left", "right":
-		if x.long == "partition" && m.cluster != nil {
-			step := 1
-			if k == "left" {
-				step = -1
-			}
-			x.value = f.nextPartition(m.cluster, step)
-			return nil
-		}
-		x.step(k == "right")
-	case "ctrl+u":
-		x.value = ""
-	default:
-		x.value = editText(x.value, k)
-	}
-	return nil
-}
-
 // usual are the values that left and right step through.
 var usual = map[string][]string{
 	"mem":           {"1G", "2G", "4G", "8G", "12G", "16G", "24G", "32G", "48G", "64G", "96G", "128G"},
@@ -366,27 +297,29 @@ var usual = map[string][]string{
 	"cpus-per-task": {"1", "2", "4", "8", "16", "32"},
 }
 
+// size makes the values of a field comparable.
+func (x *field) size(v string) int64 {
+	switch x.long {
+	case "time":
+		sec, _ := limitSec(v)
+		return sec
+	case "mem":
+		if allDigits(v) {
+			v += "M"
+		}
+		return memKib(v)
+	}
+	n, _ := strconv.ParseInt(v, 10, 64)
+	return n
+}
+
 // step goes to the next usual value above or below the current one.
 func (x *field) step(up bool) {
-	size := func(v string) int64 {
-		switch x.long {
-		case "time":
-			sec, _ := limitSec(v)
-			return sec
-		case "mem":
-			if allDigits(v) {
-				v += "M"
-			}
-			return memKib(v)
-		}
-		n, _ := strconv.ParseInt(v, 10, 64)
-		return n
-	}
-	now := size(cmp.Or(strings.TrimSpace(x.value), x.fromScript))
+	now := x.size(cmp.Or(strings.TrimSpace(x.value), x.fromScript))
 	list := usual[x.long]
 	if up {
 		for _, v := range list {
-			if size(v) > now {
+			if x.size(v) > now {
 				x.value = v
 				return
 			}
@@ -394,7 +327,7 @@ func (x *field) step(up bool) {
 		return
 	}
 	for _, v := range slices.Backward(list) {
-		if size(v) < now {
+		if x.size(v) < now {
 			x.value = v
 			return
 		}

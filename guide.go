@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 )
 
 // nodeArchs reads the processor type of every node. A program built for one
@@ -106,12 +105,14 @@ Try one task of a new array before all of them.
 }
 
 func cmdGuide() error {
-	archs := make(chan map[string]string, 1)
-	go func() { archs <- nodeArchs(runCmd(15*time.Second, "scontrol", "show", "node", "-o")) }()
 	c, err := loadCluster()
 	if err != nil {
 		return err
 	}
-	fmt.Print(c.guide(<-archs))
+	archs := map[string]string{}
+	for _, n := range c.nodes {
+		archs[n.name] = n.arch
+	}
+	fmt.Print(c.guide(archs))
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -15,6 +16,7 @@ import (
 
 type node struct {
 	name, state  string
+	arch         string
 	cpus, free   int64 // free CPUs can be given to a job
 	mem, memFree int64 // KiB
 	mine         int
@@ -41,7 +43,7 @@ type cluster struct {
 }
 
 func loadCluster() (*cluster, error) {
-	var nodesOut, partsOut, qosOut, queueOut, confOut, downOut string
+	var nodesOut, partsOut, qosOut, queueOut, confOut, downOut, infoOut string
 	var nodesErr, partsErr, qosErr, queueErr error
 	var wg sync.WaitGroup
 	wg.Go(func() {
@@ -56,6 +58,7 @@ func loadCluster() (*cluster, error) {
 	})
 	wg.Go(func() { confOut = runCmd(15*time.Second, "scontrol", "show", "config") })
 	wg.Go(func() { downOut = runCmd(15*time.Second, "sinfo", "-h", "-N", "-R", "-O", "NodeList:100,Reason:200") })
+	wg.Go(func() { infoOut = runCmd(15*time.Second, "scontrol", "show", "node", "-o") })
 	wg.Wait()
 	if err := errors.Join(nodesErr, partsErr, queueErr); err != nil {
 		return nil, err
@@ -66,6 +69,10 @@ func loadCluster() (*cluster, error) {
 	}
 	c := parseCluster(nodesOut, partsOut, qosOut, queueOut, me)
 	c.noLimits = qosErr != nil
+	archs := nodeArchs(infoOut)
+	for _, n := range c.nodes {
+		n.arch = archs[n.name]
+	}
 	for _, line := range strings.Split(confOut, "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "MaxArraySize" {
 			c.maxIndex, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
@@ -285,7 +292,7 @@ func (c *cluster) rows() []row {
 				if best.free > 0 {
 					text += fmt.Sprintf("; emptiest node: %d CPUs, %s", best.free, hbytes(best.memFree))
 				}
-				rows = append(rows, row{}, row{text: cyan("PARTITIONS OF "+pool) + "  " + dim(text)},
+				rows = append(rows, row{}, row{text: cyan("PARTITIONS OF "+shortNode(pool)) + "  " + dim(text)},
 					row{text: dim(fmt.Sprintf("%-13s %-9s %-11s %7s %8s  %s", "PARTITION", "MAX TIME", "MEM PER CPU", "WAITING", "PRIORITY", "LIMIT PER PERSON"))})
 			}
 			name, mem := p.name, "any"
@@ -313,6 +320,57 @@ func (c *cluster) rows() []row {
 	return rows
 }
 
+// nodeStart is what the names of all nodes start with, such as "bic-svhpc" for
+// bic-svhpcppc01 and bic-svhpcx8601. It never changes while this runs.
+var nodeStart atomic.Pointer[string]
+
+// findNodeStart takes the answer of sinfo, such as "bic-ppc[01-25],bic-x86[01-06]".
+func findNodeStart(list string) string {
+	var heads []string
+	inside := false
+	for _, part := range strings.FieldsFunc(strings.TrimSpace(list), func(r rune) bool {
+		if r == '[' || r == ']' {
+			inside = r == '['
+		}
+		return r == ',' && !inside
+	}) {
+		head, _, _ := strings.Cut(part, "[")
+		heads = append(heads, strings.TrimRight(head, "0123456789"))
+	}
+	if len(heads) == 0 {
+		return ""
+	}
+	start := heads[0]
+	for _, h := range heads {
+		for !strings.HasPrefix(h, start) {
+			start = start[:len(start)-1]
+		}
+	}
+	// A start that leaves only a number, or is short, stays. So does a digit
+	// at its end, which belongs to a number.
+	for _, h := range heads {
+		if h == start || len(start) < 6 || start[len(start)-1] >= '0' && start[len(start)-1] <= '9' {
+			return start[:strings.LastIndexByte(start, '-')+1]
+		}
+	}
+	return start
+}
+
+// shortNode leaves out the domain and what all names share. Slurm always gets
+// the full names.
+func shortNode(name string) string {
+	start := nodeStart.Load()
+	if start != nil && *start != "" {
+		if rest, ok := strings.CutPrefix(name, *start); ok && strings.Trim(rest, "0123456789[]-,") != "" {
+			name = strings.ReplaceAll(rest, ","+*start, ",")
+		}
+	}
+	if !strings.ContainsAny(name, "[,") {
+		name, _, _ = strings.Cut(name, ".")
+	}
+	return name
+}
+
 const nodeHead = "NODE             STATE      CPUS IN USE      CPUS FREE  MEM FREE  YOUR JOBS"
 
 func (c *cluster) nodeLine(n *node) string {
@@ -336,7 +394,7 @@ func (c *cluster) nodeLine(n *node) string {
 	if mem == "" {
 		mem = "0"
 	}
-	return strings.TrimRight(fmt.Sprintf("%-16s %s %s %10d %9s  %s", trunc(n.name, 16), state, used, n.free, mem, note), " ")
+	return strings.TrimRight(fmt.Sprintf("%-16s %s %s %10d %9s  %s", trunc(shortNode(n.name), 16), state, used, n.free, mem, note), " ")
 }
 
 func (c *cluster) lines() []string {

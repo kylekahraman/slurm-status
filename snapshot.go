@@ -225,6 +225,14 @@ func takeSnapshot(prev *snapshot, focus string, force, steps bool) *snapshot {
 		run(history)
 		run(func() { s.fs = fsLine() })
 		run(func() { s.cpuState = runCmd(5*time.Second, "sinfo", "-h", "-o", "%C") })
+		if nodeStart.Load() == nil {
+			run(func() {
+				if list := runCmd(5*time.Second, "sinfo", "-h", "-o", "%N"); list != "" {
+					start := findNodeStart(list)
+					nodeStart.Store(&start)
+				}
+			})
+		}
 	} else {
 		s.fs, s.cpuState = prev.fs, prev.cpuState
 	}

@@ -282,12 +282,9 @@ func (f *form) better(c *cluster) *partition {
 		x.value = ""
 		now = f.partition(c)
 	}
-	other := func(p *partition, arch string) bool {
-		return now != nil && strings.HasSuffix(now.name, arch) != strings.HasSuffix(p.name, arch)
-	}
 	var best *partition
 	for _, p := range c.parts {
-		if other(p, "ppc") || other(p, "x86") {
+		if a, b := now.arch(), p.arch(); a != b && a != "" && b != "" {
 			continue // the programs of the job would not run there
 		}
 		x.value = p.name
@@ -305,6 +302,19 @@ func (f *form) better(c *cluster) *partition {
 		}
 	}
 	return best
+}
+
+// arch is the processor type of the nodes, empty if unknown or mixed.
+func (p *partition) arch() string {
+	if p == nil || len(p.nodes) == 0 {
+		return ""
+	}
+	for _, n := range p.nodes {
+		if n.arch != p.nodes[0].arch {
+			return ""
+		}
+	}
+	return p.nodes[0].arch
 }
 
 // runs is what the finished tasks of the same name needed.

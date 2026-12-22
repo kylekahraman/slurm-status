@@ -112,3 +112,36 @@ func TestFormFindsPartition(t *testing.T) {
 		t.Error("without a partition that fits nothing must change")
 	}
 }
+
+func TestShortNode(t *testing.T) {
+	defer nodeStart.Store(nodeStart.Load())
+	for _, x := range [][3]string{ // all nodes, one name, what is shown
+		{"bic-svhpcppc[01-25],bic-svhpcx86[01-06]", "bic-svhpcppc01", "ppc01"},
+		{"bic-svhpcppc[01-25],bic-svhpcx86[01-06]", "bic-svhpcx86[01-06]", "x86[01-06]"},
+		{"bic-svhpcppc[01-25],bic-svhpcx86[01-06]", "bic-svhpcppc01,bic-svhpcx8601", "ppc01,x8601"},
+		{"node[01-04,07]", "node01", "node01"},
+		{"cpu[01-04],cgpu[1,3]", "cgpu1", "cgpu1"},
+		{"hpc-node[01-99]", "hpc-node01", "node01"},
+		{"r1-01,r1-02", "r1-01", "r1-01"},
+		{"n[1-3]", "n1.cluster.org", "n1"},
+		{"bic-ppc[1-2],other5", "bic-ppc1", "bic-ppc1"},
+		{"node1", "", ""},
+	} {
+		start := findNodeStart(x[0])
+		nodeStart.Store(&start)
+		if got := shortNode(x[1]); got != x[2] {
+			t.Errorf("%s of %s: got %s, want %s", x[1], x[0], got, x[2])
+		}
+	}
+}
+
+func TestPartitionKeepsProcessor(t *testing.T) {
+	c := testCluster()
+	c.parts[2].up, c.parts[2].prio = true, "999"
+	c.nodes[0].arch, c.nodes[1].arch, c.nodes[2].arch = "ppc64le", "ppc64le", "x86_64"
+	f := newForm(template{dir: t.TempDir(), script: "job.sh"})
+	f.fields[fieldTime].value = "7:00:00"
+	if p := f.better(c); p == nil || p.name != "long" {
+		t.Errorf("a job must stay on its processor type, got %+v", p)
+	}
+}

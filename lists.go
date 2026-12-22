@@ -479,20 +479,34 @@ func shortMem(kib int64) string {
 
 // memText is used and requested memory with a bar.
 func memText(rss, req int64, width int) string {
-	return level(rss, req, share(rss, req, width)+"  "+shortMem(rss)+" used of "+shortMem(req))
+	return level(rss, req, share(rss, req, width, heat(rss, req))+"  "+shortMem(rss)+" used of "+shortMem(req))
 }
 
-// bar draws a part of a whole half a line high, so that bars in
-// lines below each other stay apart.
-func bar(part, whole int64, width int) string {
-	if whole <= 0 {
-		return strings.Repeat("▁", width)
+// bar draws a part of a whole on a dark track. The squares are lower than the
+// line, so bars below each other stay apart.
+func bar(part, whole int64, width int, paint func(string) string) string {
+	n := 0
+	if whole > 0 {
+		n = int((min(max(0, part), whole)*int64(width) + whole/2) / whole)
+		if n == 0 && part > 0 {
+			n = 1
+		}
 	}
-	n := int((min(max(0, part), whole)*int64(width) + whole/2) / whole)
-	if n == 0 && part > 0 {
-		n = 1
+	rest := "■"
+	if !colorsOn {
+		rest = "·"
 	}
-	return strings.Repeat("▄", n) + strings.Repeat("▁", width-n)
+	return paint(strings.Repeat("■", n)) + color(ansiTrack, strings.Repeat(rest, width-n))
+}
+
+// heat is the colour of a bar that should not get full.
+func heat(value, limit int64) func(string) string {
+	return func(s string) string {
+		if hot := level(value, limit, s); hot != s {
+			return hot
+		}
+		return cyan(s)
+	}
 }
 
 // level colours a text by how close a value is to its limit.

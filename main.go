@@ -20,6 +20,7 @@ const (
 	ansiYel   = "\x1b[33m"
 	ansiCyan  = "\x1b[36m"
 	ansiDim   = "\x1b[2m"
+	ansiTrack = "\x1b[38;5;238m" // the empty part of a bar
 	ansiReset = "\x1b[0m"
 )
 
@@ -37,7 +38,8 @@ func color(code, s string) string {
 	if !colorsOn || s == "" {
 		return s
 	}
-	return code + s + ansiReset
+	// A color inside ends with a reset, after which this one goes on.
+	return code + strings.ReplaceAll(s, ansiReset, ansiReset+code) + ansiReset
 }
 
 func dim(s string) string    { return color(ansiDim, s) }

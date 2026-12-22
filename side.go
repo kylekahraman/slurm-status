@@ -161,7 +161,7 @@ func (m *tui) sectionPanel(section string, width int) []string {
 		}
 		add("tasks", fmt.Sprint(s.runN))
 		if sampled > 0 {
-			add("cpu", share(int64(busy*100), int64(s.cpus)*100, wide)+fmt.Sprintf("  %.1f of %s busy on average", busy, plural(s.cpus, "reserved CPU")))
+			add("cpu", share(int64(busy*100), int64(s.cpus)*100, wide, cyan)+fmt.Sprintf("  %.1f of %s busy on average", busy, plural(s.cpus, "reserved CPU")))
 			add("memory", memText(rss, s.runMem, wide))
 		}
 		title("TASKS BY PARTITION")
@@ -247,7 +247,7 @@ func (m *tui) failStats(width int) []string {
 	}
 	ended := int64(s.doneN + len(s.fails))
 	add("failed", fmt.Sprintf("%s of %s", plural(tasks, "task"), plural(jobs, "job")))
-	add("rate", share(int64(tasks), ended, 20)+fmt.Sprintf("  of the %d tasks that ran to an end", ended))
+	add("rate", share(int64(tasks), ended, 20, red)+fmt.Sprintf("  of the %d tasks that ran to an end", ended))
 	add("lost", fmt.Sprintf("%.1f CPU hours", float64(lost)/3600))
 	out = append(out, "", cyan("MOST COMMON ERRORS"))
 	slices.SortStableFunc(causes, func(a, b *failCause) int { return cmp.Compare(b.tasks, a.tasks) })
@@ -258,7 +258,7 @@ func (m *tui) failStats(width int) []string {
 				names = append(names, j.last.Name)
 			}
 		}
-		out = append(out, share(int64(c.tasks), int64(tasks), 20)+fmt.Sprintf("  %s in %s", plural(c.tasks, "task"), plural(len(c.jobs), "job")))
+		out = append(out, share(int64(c.tasks), int64(tasks), 20, red)+fmt.Sprintf("  %s in %s", plural(c.tasks, "task"), plural(len(c.jobs), "job")))
 		lines := strings.Split(ansi.Wrap(c.reason, max(10, width-2), ""), "\n")
 		for _, l := range lines[:min(len(lines), 3)] {
 			out = append(out, "  "+red(l))
@@ -283,8 +283,8 @@ func countLines(count map[string]int, width int) []string {
 }
 
 // share is a bar with its percentage, so that it needs no key.
-func share(part, whole int64, width int) string {
-	return bar(part, whole, width) + " " + usedShare(part, whole)
+func share(part, whole int64, width int, paint func(string) string) string {
+	return bar(part, whole, width, paint) + " " + usedShare(part, whole)
 }
 
 func usedShare(part, whole int64) string {

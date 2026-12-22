@@ -362,7 +362,7 @@ func (m *tui) overview(width int) []string {
 		req = max(req, memKib(it.reqMem()))
 	}
 	all := done + failed + running + waiting
-	text := share(int64(done), int64(all), wide) + fmt.Sprintf("  %d of %d", done, all)
+	text := share(int64(done), int64(all), wide, green) + fmt.Sprintf("  %d of %d", done, all)
 	for _, x := range []struct {
 		n     int
 		word  string
@@ -381,7 +381,7 @@ func (m *tui) overview(width int) []string {
 	}
 	if sampled > 0 && g != nil {
 		cpus := max(1, g.Cpus) * sampled
-		add("cpu", share(int64(cores*100), int64(cpus)*100, wide)+fmt.Sprintf("  %.1f of %s busy", cores, plural(cpus, "CPU")))
+		add("cpu", share(int64(cores*100), int64(cpus)*100, wide, cyan)+fmt.Sprintf("  %.1f of %s busy", cores, plural(cpus, "CPU")))
 	}
 	if left < 1<<62 {
 		add("limit", fmtSec(left)+" until the first task hits its time limit")
@@ -410,7 +410,7 @@ func (m *tui) extremes(width int) []string {
 		out = append(out, "", cyan(title))
 		for _, it := range items[:min(10, len(items))] {
 			if v := value(it); v > 0 {
-				out = append(out, ansi.Truncate(fmt.Sprintf("%-14s %-12s %s %8s", taskName(it.ID), trunc(m.subjects[it.ID], 12), bar(v, value(items[0]), 20), show(v)), width, "…"))
+				out = append(out, ansi.Truncate(fmt.Sprintf("%-14s %-12s %s %8s", taskName(it.ID), trunc(m.subjects[it.ID], 12), bar(v, value(items[0]), 20, cyan), show(v)), width, "…"))
 			}
 		}
 	}

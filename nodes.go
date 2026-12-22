@@ -74,7 +74,7 @@ func (c *cluster) partitionPanel(name string, width int) []string {
 		if !p.up {
 			add("state", red("closed"))
 		}
-		add("CPUs in use", share(cpus-p.freeCPUs(), cpus, 20)+fmt.Sprintf("  %d of %d free", p.freeCPUs(), cpus))
+		add("CPUs in use", share(cpus-p.freeCPUs(), cpus, 20, cyan)+fmt.Sprintf("  %d of %d free", p.freeCPUs(), cpus))
 		add("max time", longTime(p.maxSec))
 		if p.memPerCPU > 0 {
 			add("memory", "up to "+hbytes(p.memPerCPU)+" per CPU")
@@ -142,13 +142,13 @@ func nodeText(show, queue, me string) string {
 	if _, why, ok := strings.Cut(show, " Reason="); ok {
 		add("reason", red(strings.TrimSpace(firstLine(why))))
 	}
-	add("CPUs reserved", share(num("CPUAlloc"), num("CPUTot"), 20)+fmt.Sprintf("  %d of %d", num("CPUAlloc"), num("CPUTot")))
+	add("CPUs reserved", share(num("CPUAlloc"), num("CPUTot"), 20, cyan)+fmt.Sprintf("  %d of %d", num("CPUAlloc"), num("CPUTot")))
 	if load := v["CPULoad"]; load != "" {
 		add("load", load+dim("  (threads that really run, or wait for the disk)"))
 	}
 	mem := num("RealMemory") * 1024
 	used := num("AllocMem") * 1024
-	add("mem reserved", share(used, mem, 20)+fmt.Sprintf("  %s of %s", shortMem(used), shortMem(mem)))
+	add("mem reserved", share(used, mem, 20, cyan)+fmt.Sprintf("  %s of %s", shortMem(used), shortMem(mem)))
 	if free := num("FreeMem"); free > 0 {
 		add("mem unused", shortMem(free*1024)+dim("  (files that Linux keeps in memory count as used)"))
 	}

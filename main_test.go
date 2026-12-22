@@ -219,8 +219,8 @@ func TestReqMemPerCPU(t *testing.T) {
 }
 
 func TestBar(t *testing.T) {
-	for part, want := range map[int64]string{0: "▁▁▁▁", 1: "▄▁▁▁", 50: "▄▄▁▁", 100: "▄▄▄▄", 200: "▄▄▄▄"} {
-		if got := bar(part, 100, 4); got != want {
+	for part, want := range map[int64]string{0: "····", 1: "■···", 50: "■■··", 100: "■■■■", 200: "■■■■"} {
+		if got := bar(part, 100, 4, cyan); got != want {
 			t.Errorf("%d: got %s, want %s", part, got, want)
 		}
 	}

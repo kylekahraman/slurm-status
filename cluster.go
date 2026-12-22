@@ -388,7 +388,7 @@ func (c *cluster) nodeLine(n *node) string {
 		note = strings.TrimSpace(note + " " + red(c.reasons[n.name]))
 	}
 	if n.cpus > 0 {
-		used = share(n.cpus-n.free, n.cpus, 10)
+		used = share(n.cpus-n.free, n.cpus, 10, cyan)
 	}
 	mem := hbytes(n.memFree)
 	if mem == "" {

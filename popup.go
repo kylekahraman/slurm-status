@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ func button(s string) string { return color("\x1b[7m", " "+s+" ") }
 // popRoom is the most text that fits into a pop-up.
 func (m *tui) popRoom() (width, height int) { return max(20, m.width-10), max(1, m.height-6) }
 
+var trackRe = regexp.MustCompile(regexp.QuoteMeta(ansiTrack) + "■+")
+
 // overlay draws a box over a greyed screen.
 func (m *tui) overlay(lines []string, title string, body []string, wide int, hint string) []string {
 	w := max(wide, ansi.StringWidth(title)+4, ansi.StringWidth(hint)+4, 24)
@@ -34,7 +37,9 @@ func (m *tui) overlay(lines []string, title string, body []string, wide int, hin
 	}
 	out := make([]string, len(lines))
 	for y, l := range lines {
-		plain := ansi.Strip(l)
+		plain := ansi.Strip(trackRe.ReplaceAllStringFunc(l, func(t string) string {
+			return strings.Repeat("·", strings.Count(t, "■")) // without color it would look full
+		}))
 		in := y - m.box.y
 		if in < 0 || in >= m.box.h {
 			out[y] = dim(plain)
@@ -200,7 +205,7 @@ func diskOutput(string) (string, error) {
 			if kind.flag == "-i" {
 				text = fmt.Sprintf("%.1f of %.1f million", float64(used)/1e6, float64(used+free)/1e6)
 			}
-			b.WriteString(dim(fmt.Sprintf("%-8s", kind.label)) + level(used, used+free, share(used, used+free, 30)) + "  " + text + "\n")
+			b.WriteString(dim(fmt.Sprintf("%-8s", kind.label)) + level(used, used+free, share(used, used+free, 30, heat(used, used+free))) + "  " + text + "\n")
 		}
 	}
 	b.WriteString("\n" + dim("This is the whole file system, shared with everybody. FS_PATHS sets which ones are shown."))

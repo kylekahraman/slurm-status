@@ -210,7 +210,7 @@ func (m *tui) panel(id string, width, height int) []string {
 			}
 		}
 		if !isTask && g.Total > 1 {
-			text := green(share(int64(g.Done), int64(g.Total), wide)) + fmt.Sprintf("  %d of %d done, %d running", g.Done, g.Total, g.Run)
+			text := share(int64(g.Done), int64(g.Total), wide, green) + fmt.Sprintf("  %d of %d done, %d running", g.Done, g.Total, g.Run)
 			if g.Pend > 0 {
 				text += fmt.Sprintf(", %d waiting", g.Pend)
 			}
@@ -227,13 +227,13 @@ func (m *tui) panel(id string, width, height int) []string {
 		spent, left := elapsedSec(t.Elapsed), leftSec(t.Left)
 		text := t.Elapsed + " so far, " + t.Left + " left"
 		if left < 1<<62 && spent+left > 0 {
-			text = level(spent, spent+left, share(spent, spent+left, wide)) + "  " + text
+			text = level(spent, spent+left, share(spent, spent+left, wide, heat(spent, spent+left))) + "  " + text
 		}
 		add("time", text)
 		add("memory", memText(u.RSS, memKib(g.Mem), wide))
 		if sampled {
 			cpus := max(1, g.Cpus)
-			add("cpu", share(int64(u.Cores*100), int64(cpus)*100, wide)+fmt.Sprintf("  %.1f of %s busy on average", u.Cores, plural(cpus, "CPU")))
+			add("cpu", share(int64(u.Cores*100), int64(cpus)*100, wide, cyan)+fmt.Sprintf("  %.1f of %s busy on average", u.Cores, plural(cpus, "CPU")))
 		}
 		add("node", t.Node+", "+g.Part)
 	case g != nil && !known:

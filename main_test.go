@@ -740,6 +740,25 @@ func TestColumnsStayInLine(t *testing.T) {
 	}
 }
 
+// Slurm answers with an empty record once the processes of a job are gone.
+func TestEndingJobIsNotIdle(t *testing.T) {
+	fakeClient(t, "sstat", `printf '1.batch|0|213503982334-14:25:51|\n2.batch|1|01:00.000|1024M\n3.batch|0|213503982334-14:25:51|\n'`)
+	s := &snapshot{usage: loadUsage(map[string]string{"1": "2:00", "2": "2:00", "3": "0:05"})}
+	if _, ok := s.usage["3"]; ok || !s.usage["1"].Ending || s.usage["2"].Ending {
+		t.Fatalf("got %+v", s.usage)
+	}
+	s.groups = []*jobGroup{
+		{Key: "1", Mem: "4G", Cpus: 1, Run: 1, Tasks: []task{{ID: "1", Raw: "1"}}},
+		{Key: "9", Mem: "4G", Cpus: 1, Run: 2, Tasks: []task{{ID: "9_1", Raw: "1"}, {ID: "9_2", Raw: "2"}}}}
+	s.summarise()
+	if g := s.groups[1]; g.Usage.Ending || g.Usage.Cores != 0.5 {
+		t.Errorf("ending tasks count in the mean: %+v", g.Usage)
+	}
+	if text := runningRow(s.groups[0], listOpts{bars: true}).text; !strings.Contains(text, "ending") || strings.Contains(text, "0%") {
+		t.Errorf("row %q", text)
+	}
+}
+
 func TestShortCPUKeepsTheLastColumn(t *testing.T) {
 	g := func(cpus int, cores float64) *jobGroup {
 		return &jobGroup{Key: "1", Mem: "4G", Cpus: cpus, Run: 1, Total: 1, Sampled: 1, Tasks: []task{{ID: "1", Node: "node01"}}, Usage: usage{RSS: 1, Cores: cores}}

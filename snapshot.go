@@ -19,6 +19,8 @@ type task struct {
 type usage struct {
 	RSS   int64   // KiB, highest step
 	Cores float64 // average since the start
+	// Ending: the work is over, but Slurm has not closed the job yet.
+	Ending bool
 }
 
 type jobGroup struct {
@@ -182,7 +184,16 @@ func loadUsage(elapsed map[string]string) map[string]usage {
 		}
 		seen[f[0]] = true
 		raw, _, _ := strings.Cut(f[0], ".")
+		if f[1] == "0" && memKib(f[3]) == 0 {
+			// No process left to measure. A new job can look the same until
+			// Slurm takes its first sample.
+			if _, ok := res[raw]; !ok && elapsedSec(elapsed[raw]) >= 60 {
+				res[raw] = usage{Ending: true}
+			}
+			continue
+		}
 		u := res[raw]
+		u.Ending = false
 		u.RSS = max(u.RSS, memKib(f[3]))
 		if secs := elapsedSec(elapsed[raw]); secs > 0 {
 			n, _ := strconv.Atoi(f[1])
@@ -315,9 +326,12 @@ func (s *snapshot) summarise() {
 		// Reset first: after a failed squeue the group carries old sums.
 		g.Usage, g.Sampled, g.Done, g.Failed = usage{}, 0, 0, 0
 		live := map[string]bool{}
+		ending := 0
 		for _, t := range g.Tasks {
 			live[t.ID] = true
-			if u, ok := s.usage[t.Raw]; ok {
+			if u, ok := s.usage[t.Raw]; ok && u.Ending {
+				ending++
+			} else if ok {
 				g.Usage.RSS = max(g.Usage.RSS, u.RSS)
 				g.Usage.Cores += u.Cores
 				g.Sampled++
@@ -326,6 +340,7 @@ func (s *snapshot) summarise() {
 		if g.Sampled > 0 {
 			g.Usage.Cores /= float64(g.Sampled)
 		}
+		g.Usage.Ending = ending > 0 && ending == len(g.Tasks)
 		g.Total = g.Run + g.Pend
 		for _, e := range s.arrays[g.Key] {
 			if live[e.ID] || e.State == "RUNNING" || e.State == "PENDING" {

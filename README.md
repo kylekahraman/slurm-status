@@ -60,6 +60,8 @@ uses the most and `CPU` the mean over its running tasks. Memory turns yellow at
 75 % of the request and red at 90 %. CPU is the average since the start, so it
 lags a short spike. It is green from 0.4 cores, yellow below, and red below
 0.05. `ELAPSED` and `LEFT` belong to the task with the least time left.
+`ending` in the `CPU` column means the work is over, but Slurm has not closed the
+job yet, so there is nothing left to measure.
 
 `slurm ps 168445` drills into one job and lists every task. `BUSY` counts tasks
 whose CPU time grew during the sample, which answers whether the array is

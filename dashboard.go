@@ -178,7 +178,18 @@ func memField(rss int64, req string, width int) string {
 	return level(rss, memKib(req), fmt.Sprintf("%-*s", width, shortMem(rss)+"/"+shortMem(memKib(req))))
 }
 
+// memShare is the used part of the request, or blank without a measurement.
+func memShare(rss int64, req string) string {
+	if rss == 0 {
+		return "    "
+	}
+	return level(rss, memKib(req), usedShare(rss, memKib(req)))
+}
+
 func cpuField(u usage, sampled bool, cpus int) string {
+	if u.Ending {
+		return dim(fmt.Sprintf("%-7s", "ending"))
+	}
 	if !sampled {
 		return fmt.Sprintf("%-7s", "")
 	}

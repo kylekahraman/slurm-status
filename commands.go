@@ -323,7 +323,7 @@ func ioOutput(id string) (string, error) {
 				fmt.Fprintf(&b, "  mem      %s\n", mem)
 			}
 		}
-		if cpu != "" {
+		if elapsedSec(cpu) > 0 {
 			fmt.Fprintf(&b, "  cpu      %s\n", cpu)
 		}
 	}

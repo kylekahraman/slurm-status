@@ -177,7 +177,7 @@ func runningRow(g *jobGroup, o listOpts) row {
 	}
 	memBar := ""
 	if o.bars {
-		memBar = level(g.Usage.RSS, memKib(g.Mem), usedShare(g.Usage.RSS, memKib(g.Mem))) + " "
+		memBar = memShare(g.Usage.RSS, g.Mem) + " "
 	}
 	tasks, where := "", shortNode(t.Node)
 	if g.Total > 1 {

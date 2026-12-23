@@ -193,7 +193,7 @@ func taskRows(s *snapshot, key string, o taskOpts) []row {
 			}
 		case it.live != nil && g != nil:
 			u, ok := s.usage[it.live.Raw]
-			mem = memField(u.RSS, g.Mem, 11) + " " + level(u.RSS, memKib(g.Mem), usedShare(u.RSS, memKib(g.Mem)))
+			mem = memField(u.RSS, g.Mem, 11) + " " + memShare(u.RSS, g.Mem)
 			at, rest = strings.TrimSpace(ansi.Strip(cpuField(u, ok, g.Cpus))), shortNode(it.live.Node)
 			if left := leftSec(it.live.Left); left < 1<<62 && it.secs+left > 0 && it.secs*100/(it.secs+left) >= 75 {
 				rest += "  " + level(it.secs, it.secs+left, it.live.Left+" until the time limit")
@@ -344,7 +344,7 @@ func (m *tui) overview(width int) []string {
 			running++
 			nodes[it.live.Node]++
 			left = min(left, leftSec(it.live.Left))
-			if u, ok := m.snap.usage[it.live.Raw]; ok {
+			if u, ok := m.snap.usage[it.live.Raw]; ok && !u.Ending {
 				rss = u.RSS
 				cores += u.Cores
 				sampled++

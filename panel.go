@@ -230,8 +230,12 @@ func (m *tui) panel(id string, width, height int) []string {
 			text = level(spent, spent+left, share(spent, spent+left, wide, heat(spent, spent+left))) + "  " + text
 		}
 		add("time", text)
-		add("memory", memText(u.RSS, memKib(g.Mem), wide))
-		if sampled {
+		if u.Ending {
+			add("state", "work is over, waiting for Slurm to close the job")
+		} else {
+			add("memory", memText(u.RSS, memKib(g.Mem), wide))
+		}
+		if sampled && !u.Ending {
 			cpus := max(1, g.Cpus)
 			add("cpu", share(int64(u.Cores*100), int64(cpus)*100, wide, cyan)+fmt.Sprintf("  %.1f of %s busy on average", u.Cores, plural(cpus, "CPU")))
 		}

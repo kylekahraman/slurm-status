@@ -119,6 +119,9 @@ type tui struct {
 	sideLog    bool // from the end, because it shows a log
 	split      int  // width of the list in percent, 0 for automatic
 	dragging   bool
+	pick       *pick    // text selected with the mouse
+	sideDrawn  []string // the panel on screen
+	sideText   []string // its visible log lines, not cut off
 	logRow     int      // of the panel, where the log begins; -1 for none
 	box        rect     // the pop-up
 	drawn      []string // the last screen
@@ -177,6 +180,7 @@ func (m *tui) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 	switch msg := msg.(type) {
 	case peekMsg:
+		m.dropPick()
 		m.peeking = false
 		if more := len(msg.log) - len(m.peeks[msg.id].log); msg.id == m.peekID && m.sideLog && m.sideAt > 0 && more > 0 {
 			m.sideAt += more // keep the text in place while the log grows
@@ -187,6 +191,7 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		}
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.pick = nil
 		if m.screen == screenLog && len(m.log.raw) > 0 {
 			m.layout()
 		}
@@ -195,6 +200,9 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 			m.scroll = max(0, len(m.lines)-m.bodyHeight())
 		}
 	case snapMsg:
+		if m.pick != nil && m.pick.side {
+			m.dropPick()
+		}
 		if m.build && m.snap == nil {
 			m.build = false
 			m.snap = msg.s
@@ -280,11 +288,13 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		return m, m.click(msg.Mouse())
 	case tea.MouseMotionMsg:
 		m.drag(msg.X)
+		m.movePick(msg.Mouse())
 	case tea.MouseReleaseMsg:
 		if m.dragging {
 			m.dragging = false
 			m.remember()
 		}
+		return m, m.endPick()
 	case tea.MouseWheelMsg:
 		return m, m.wheel(msg.Mouse())
 	case tea.PasteMsg:
@@ -315,6 +325,12 @@ func (m *tui) update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 func (m *tui) key(k string) tea.Cmd {
 	if k == "ctrl+c" {
 		return tea.Quit
+	}
+	marked := m.pick != nil && m.pick.moved
+	m.pick = nil
+	if marked && k == "esc" && m.ask == nil && m.confirm == "" {
+		m.notice = ""
+		return nil
 	}
 	if q := m.ask; q != nil {
 		m.ask = nil
@@ -1050,7 +1066,7 @@ func (m *tui) draw() []string {
 		}
 		if m.hasPanel() {
 			w := m.listWidth()
-			lines = append(lines[:len(header)], beside(lines[len(header):], m.side(m.width-w-2, height), w, height)...)
+			lines = append(lines[:len(header)], beside(lines[len(header):], m.panelLines(m.width-w-2, height), w, height)...)
 		} else {
 			for i := len(header); i < len(lines); i++ {
 				lines[i] = ansi.Truncate(lines[i], m.width, "…")
@@ -1071,12 +1087,14 @@ func (m *tui) draw() []string {
 		}
 		if m.hasPanel() {
 			w := m.listWidth()
-			text = beside(text, m.side(m.width-w-2, height), w, height)
+			text = beside(text, m.panelLines(m.width-w-2, height), w, height)
 		}
 		lines = append(lines, text...)
 	} else {
 		end := len(m.lines) - m.scroll
-		lines = append(lines, m.lines[max(0, end-height):max(0, end)]...)
+		for i := max(0, end-height); i < end; i++ {
+			lines = append(lines, m.paintPick(i, m.lines[i]))
+		}
 	}
 	for len(lines) < m.height-1 {
 		lines = append(lines, "")

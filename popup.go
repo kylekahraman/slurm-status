@@ -283,10 +283,11 @@ MOUSE
   click          select; again to open; titles fold
   top bar        jump to a section, nodes or disk
   last line      press that key
+  drag in a log  select text and copy it
   log at right   open it in full
   middle line    drag to resize
   right click    back
-  m              mouse off, to select text
+  m              mouse off, to select anything
 
 WHAT THE NUMBERS MEAN
   TASKS          done of all; for failed jobs, failed of all

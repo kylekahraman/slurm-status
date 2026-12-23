@@ -99,7 +99,7 @@ running arrays, and failed of all that ended for failed ones.
 | `?` | all keys, in a pop-up |
 | `R` | run the failed tasks again, after a `y`; needs `slurm run` |
 | `r`, `p` | refresh now, pause |
-| `m` | turn the mouse off to select text, or on again |
+| `m` | turn the mouse off to select text outside a log, or on again |
 | `esc`, `q` | back, quit |
 
 The mouse works too: click a job to select it and once more to open it, click a
@@ -107,7 +107,11 @@ section title to fold it, scroll with the wheel, and go back with a right click.
 The parts of the top bar jump to a section, the nodes or the disk space. The
 hints in the last line and the buttons of a question can be clicked, and a click
 on the log at the right opens it in full. `y`, `i`, `u` and `?` open a pop-up that `esc` or a click outside closes.
-Most terminals still select text while `shift` or `option` is held.
+
+Drag over a log, in full or at the right, to select text. It is copied when you
+let go, if the terminal allows it. Drag past the top or bottom of the full log to
+scroll, and to the right edge to take the rest of a line that is cut off. `esc`
+removes the mark. Elsewhere, most terminals still select text while `shift` or `option` is held.
 
 The log view follows the end of the log, and its title says when the job last
 wrote to it. Errors are red.

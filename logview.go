@@ -52,7 +52,7 @@ func (m *tui) showLog(msg logMsg) tea.Cmd {
 			return nil
 		}
 		msg.path = m.logPath // try again in a second
-	} else if !msg.same {
+	} else if !msg.same && (m.pick == nil || !m.pick.held) {
 		before := len(m.lines)
 		m.log.raw, m.log.size, m.log.written = msg.lines, msg.size, msg.written
 		m.layout()
@@ -68,6 +68,7 @@ func (m *tui) showLog(msg logMsg) tea.Cmd {
 // layout turns the lines of the log into lines of the screen. Errors are red
 // and matches of the search yellow.
 func (m *tui) layout() {
+	m.pick = nil // its lines are numbered anew
 	m.lines, m.log.starts = nil, m.log.starts[:0]
 	find := strings.ToLower(m.log.find)
 	for i, line := range m.log.raw {

@@ -288,7 +288,8 @@ func (m *tui) panel(id string, width, height int) []string {
 		}
 		m.logRow = len(out) + 1
 		title("LOG OF " + p.task + "  " + where)
-		for _, l := range p.log[max(0, end-room):end] {
+		m.sideText = p.log[max(0, end-room):end]
+		for _, l := range m.sideText {
 			l = ansi.Truncate(l, width, "…")
 			if isTrouble(l) {
 				l = red(l)

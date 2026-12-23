@@ -376,54 +376,38 @@ func checkPython(v *shellVars, words []string, cwd string, shifted, indented boo
 
 var moduleRe = regexp.MustCompile(`^[A-Za-z_][\w.]*$`)
 
-// checkJob is checkScript for the arguments of sbatch, with the limits of the
-// partition. Notes do not stop a job.
-func checkJob(dir string, args, env []string) (problems, notes []string) {
+// checkJob is checkScript for the arguments of sbatch, with all limits. Notes
+// do not stop a job. The text of a script from standard input is in stdin.
+func checkJob(dir string, args, env []string, stdin string) (problems, notes []string) {
 	opts, rest := parseSbatch(args)
-	if len(rest) == 0 {
-		return nil, nil
-	}
-	env = slices.Clone(env)
-	for _, o := range opts {
-		if o.name == "export" {
-			for _, kv := range strings.Split(o.value, ",") {
-				if strings.Contains(kv, "=") {
-					env = append(env, kv)
-				}
-			}
-		}
-		if o.name == "chdir" || o.name == "D" {
-			dir = filepath.Join(dir, o.value)
-			if filepath.IsAbs(o.value) {
-				dir = o.value
-			}
-		}
-	}
 	var inScript, unsure []string
 	done := make(chan bool)
 	go func() {
+		defer close(done)
+		if len(rest) == 0 {
+			return
+		}
+		dir, env := dir, slices.Clone(env)
+		for _, o := range opts {
+			if o.name == "export" {
+				for _, kv := range strings.Split(o.value, ",") {
+					if strings.Contains(kv, "=") {
+						env = append(env, kv)
+					}
+				}
+			}
+			if o.name == "chdir" || o.name == "D" {
+				dir = filepath.Join(dir, o.value)
+				if filepath.IsAbs(o.value) {
+					dir = o.value
+				}
+			}
+		}
 		inScript, unsure = checkScript(dir, rest[0], rest[1:], env)
-		close(done)
 	}()
-	if c, err := loadCluster(); err == nil {
-		f := newForm(template{dir: dir, script: rest[0], old: &submission{Args: args}})
-		_, bad, note := f.rules(c)
-		problems, notes = bad, note
-	}
+	problems, notes = checkLimits(dir, args, env, stdin)
 	<-done
 	return append(problems, inScript...), append(notes, unsure...)
-}
-
-// cmdSubmit is cmdRun for programs: it submits nothing that must fail.
-func cmdSubmit(args []string) error {
-	dir, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	if problems, _ := checkJob(dir, args, os.Environ()); len(problems) > 0 {
-		return errors.New("not submitted, this job would fail:\n- " + strings.Join(problems, "\n- "))
-	}
-	return cmdRun(args)
 }
 
 func cmdCheck(args []string) error {
@@ -431,10 +415,10 @@ func cmdCheck(args []string) error {
 	if err != nil {
 		return err
 	}
-	if _, rest := parseSbatch(args); len(rest) == 0 {
-		return errors.New("usage: slurm check [sbatch options] script [arguments]")
+	if len(args) == 0 {
+		return errors.New("usage: slurm check [sbatch options] [script [arguments]]")
 	}
-	problems, notes := checkJob(dir, args, os.Environ())
+	problems, notes := checkJob(dir, args, os.Environ(), "")
 	for _, p := range problems {
 		fmt.Println(red("problem: ") + p)
 	}

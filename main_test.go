@@ -21,6 +21,23 @@ func fakeClient(t *testing.T, name, body string) {
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 }
 
+// fakeLimits answers like the cluster where a job for 4 CPUs waited forever in
+// a partition that allows 2.
+func fakeLimits(t *testing.T) {
+	t.Helper()
+	fakeClient(t, "sinfo", `case "$*" in *-R*) ;; *) echo "n1 tiny* idle 0/64/0/64 256000 0"; echo "n1 big idle 0/64/0/64 256000 0";; esac`)
+	fakeClient(t, "squeue", "")
+	fakeClient(t, "scontrol", `case "$*" in
+*partition*) echo "PartitionName=tiny Default=YES QoS=t MaxTime=06:00:00 Nodes=n1 PriorityJobFactor=9 State=UP DefMemPerCPU=8000 MaxMemPerCPU=16000"
+	echo "PartitionName=big QoS=b MaxTime=06:00:00 Nodes=n1 PriorityJobFactor=5 State=UP DefMemPerCPU=8000 MaxMemPerCPU=16000";;
+*config*) echo "AccountingStorageEnforce = associations,limits"; echo "MaxArraySize = 1001";;
+esac`)
+	fakeClient(t, "sacctmgr", `case "$*" in
+*qos*format*name*) echo "Name|Flags|MaxTRES"; echo "normal||"; echo "t||cpu=2,mem=16000M"; echo "b||cpu=4,mem=32000M";;
+*assoc*) echo "Cluster|Account|User|Partition|Par Name|Def QOS|MaxTRES";;
+esac`)
+}
+
 func TestSampleSstatNamesArrayTasks(t *testing.T) {
 	fakeClient(t, "squeue", `printf '639|637_6\n637|637_29\n'`)
 	fakeClient(t, "sstat", `printf '639.batch|02:22.000|2048K\n637.batch|02:25.000|1024K\n'`)
@@ -312,6 +329,7 @@ func TestRunAndRerun(t *testing.T) {
 	fakeClient(t, "sbatch", `pwd > `+log+`; for a in "$@"; do echo "[$a]"; done >> `+log+`
 echo "$MINT_OUT,$ADDED_LATER,$MY_API_TOKEN" >> `+log+`; echo 700`)
 	fakeClient(t, "sacct", `printf '%s\n' '700_1|FAILED|x|1:0|x|p|1||4Gn|1|x|x|job' '700_2|COMPLETED|x|0:0|x|p|1||4Gn|1|x|x|job' '700_3|TIMEOUT|x|0:0|x|p|1||4Gn|1|x|x|job' '700_4|FAILED|x|0:0|x|p|1||4Gn|1|x|x|job' '700_5|CANCELLED|x|0:0|x|p|1||4Gn|1|x|x|job'`)
+	fakeLimits(t)
 	t.Chdir(work)
 	if err := cmdRun([]string{"--array=1-5%2", "-d", "afterok:5", "--mem", "4G", "job.sh", "--label", "a b"}); err != nil {
 		t.Fatal(err)
@@ -513,8 +531,8 @@ func testCluster() *cluster {
 	c := parseCluster(
 		"n1 small* mixed 8/56/0/64 256000 16000\nn1 long mixed 8/56/0/64 256000 16000\nn2 small* drained 0/0/64/64 256000 0\nx1 other idle 0/32/0/32 128000 0\n",
 		"PartitionName=small Default=YES QoS=q1 MaxTime=06:00:00 Nodes=n[1-2] PriorityJobFactor=256 State=UP MaxMemPerCPU=8000\nPartitionName=long Default=NO QoS=q2 MaxTime=4-00:00:00 Nodes=n1 PriorityJobFactor=1 State=UP MaxMemPerNode=UNLIMITED\nPartitionName=other Default=NO QoS=q1 MaxTime=UNLIMITED Nodes=x1 State=DOWN\n",
-		"q1||||\nq2|cpu=24,mem=187.50G|2|5|\n",
 		"PENDING|small,long|bob|\nRUNNING|small|me|n1\nRUNNING|small|bob|n1\n", "me")
+	c.addLimits("Name|MaxTRESPU|MaxJobsPU|MaxSubmitPU|MaxWall\nq1||||\nq2|cpu=24,mem=187.50G|2|5|\n", "", "")
 	c.maxIndex = 1025
 	return c
 }

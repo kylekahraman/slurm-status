@@ -1,0 +1,4 @@
+#!/bin/sh
+# slurm-status guard: stands before the real sbatch on PATH and submits only
+# jobs that can run. See "Guard plain sbatch" in the README.
+exec "$(dirname "$(readlink -f "$0")")/../slurm" submit "$@"

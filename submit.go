@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -175,7 +176,11 @@ var sbatchNotes io.Writer = os.Stderr
 
 // submit runs sbatch and returns the job ID.
 func submit(dir string, args, env []string) (string, error) {
-	cmd := exec.Command("sbatch", append([]string{"--parsable"}, args...)...)
+	sbatch, err := realSbatch()
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.Command(sbatch, append([]string{"--parsable"}, args...)...)
 	cmd.Dir, cmd.Env = dir, watched(env)
 	var msg strings.Builder
 	cmd.Stderr = &msg
@@ -194,19 +199,45 @@ func submit(dir string, args, env []string) (string, error) {
 	return id, nil
 }
 
-// cmdRun is sbatch that remembers how the job was started.
-func cmdRun(args []string) error {
+// cmdRun is sbatch that remembers how the job was started, and refuses a job
+// over a limit, which Slurm would accept and never start.
+func cmdRun(args []string) error { return run(args, checkLimits) }
+
+// cmdSubmit is cmdRun for programs: it also reads the script and its code, and
+// submits nothing that must fail.
+func cmdSubmit(args []string) error { return run(args, checkJob) }
+
+func run(args []string, check func(dir string, args, env []string, stdin string) (problems, notes []string)) error {
 	opts, script := parseSbatch(args)
 	wrapped := hasOption(opts, "wrap")
-	if hasOption(opts, "help", "usage", "version", "test-only", "h", "V") || len(script) == 0 && !wrapped {
-		// Nothing that could be repeated: a question to sbatch, or a script from standard input.
-		cmd := exec.Command("sbatch", args...)
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		return cmd.Run()
-	}
+	question := hasOption(opts, "help", "usage", "version", "test-only", "h", "V")
 	dir, err := os.Getwd()
 	if err != nil {
 		return err
+	}
+	var stdin []byte
+	if !question {
+		if len(script) == 0 && !wrapped {
+			if stdin, err = io.ReadAll(os.Stdin); err != nil {
+				return err
+			}
+		}
+		if problems, _ := check(dir, args, os.Environ(), string(stdin)); len(problems) > 0 {
+			return errors.New("not submitted, this job would fail or never start:\n- " + strings.Join(problems, "\n- "))
+		}
+	}
+	if question || len(script) == 0 && !wrapped {
+		// Nothing that could be repeated: a question to sbatch, or a script from standard input.
+		sbatch, err := realSbatch()
+		if err != nil {
+			return err
+		}
+		cmd := exec.Command(sbatch, args...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if !question {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		return cmd.Run()
 	}
 	id, saveErr := submitAndSave(dir, args, os.Environ())
 	if id == "" {
@@ -321,7 +352,7 @@ func replaced(o sbatchOption, by []sbatchOption) bool {
 }
 
 func (p *rerunPlan) problems() []string {
-	problems, _ := checkJob(p.old.Dir, p.args, p.old.environ())
+	problems, _ := checkJob(p.old.Dir, p.args, p.old.environ(), "")
 	return problems
 }
 

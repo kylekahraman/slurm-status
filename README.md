@@ -164,7 +164,7 @@ undoes it. The form shows what finished tasks of the same name needed in the las
 24 hours, and `ctrl+l` asks for that with some to spare. It shows the exact
 command, and submits only after a `y`. An earlier submission
 keeps its environment. `CAN IT RUN?` compares the job with the rules of
-the partition: time, memory, node size, array index and the limits per person.
+the partition, as listed under [Limits](#limits).
 Slurm may accept a job that breaks them and never start it. If another
 partition takes the job as it is, `ctrl+f` chooses it. Arguments may be quoted, but variables are not expanded.
 
@@ -183,11 +183,12 @@ started with plain `sbatch` cannot be rerun. To cover them as well, add
 ### Check before submitting
 
 `slurm check` takes the arguments of `sbatch` and looks for reasons why the job
-must fail, without running it. `slurm submit` is `slurm run` with this check: it
-submits nothing if it finds a problem. The check covers:
+must fail, without running it. Without a script it checks only the options.
+`slurm submit` is `slurm run` with this check: it submits nothing if it finds a
+problem. The check covers:
 
 - bash syntax, and files that the script sources from the submit directory
-- the limits of the partition, as in the form
+- all [limits](#limits)
 - project modules and names that the Python code imports but that do not exist,
   such as after an incomplete upload
 - packages missing from the Python environment that the script names
@@ -195,6 +196,37 @@ submits nothing if it finds a problem. The check covers:
 It reads code with `checker.py` and imports nothing, so it takes about two
 seconds. It reports only what is certain. Imports inside functions or `try`
 blocks, and values that a command produces, are not followed.
+
+### Limits
+
+Slurm accepts a job that asks for more than a limit allows, and then never
+starts it (`QOSMaxCpuPerJobLimit`). `slurm run`, `slurm submit` and
+`slurm rerun -y` refuse such a job, say which limit it breaks, and name
+partitions that take it as it is. They compare the job with:
+
+- the partition: time, nodes, CPUs and memory per node, memory per CPU, node size
+- the QOS of the partition and of the job, and your account with those above it:
+  CPUs, memory, nodes and GPUs per job, per node, per person, per account and for
+  the whole group, the smallest job, CPU minutes, time, and jobs submitted
+- the highest array index
+
+They count as Slurm does: options before `SBATCH_` variables before the script,
+tasks times CPUs, the default memory, and the CPUs that Slurm adds for much
+memory. A job that must only wait for your other jobs is not refused. If Slurm does not
+tell its limits, nothing is submitted.
+
+### Guard plain sbatch
+
+An alias does not reach scripts or `ssh host sbatch ...`. This puts a guard
+before the real `sbatch` on `PATH`, which passes every job to `slurm submit`:
+
+```bash
+ln -s ~/slurm-status/guard/sbatch ~/.local/bin/sbatch
+```
+
+Check with `ssh host 'command -v sbatch'`. A call of `/usr/bin/sbatch` still goes
+around it. Only an administrator can close that, with the flag `DenyOnLimit` on
+each QOS.
 
 ### For scripts and agents
 

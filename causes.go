@@ -340,6 +340,7 @@ func (c *cluster) data() any {
 		Free    int64             `json:"free_cpus"`
 		Waiting int               `json:"waiting"`
 		Limits  map[string]string `json:"limits_per_person,omitempty"`
+		PerJob  map[string]string `json:"limits_per_job,omitempty"`
 	}
 	nodes, parts := []nodeData{}, []partData{}
 	for _, n := range c.nodes {
@@ -352,7 +353,7 @@ func (c *cluster) data() any {
 				limits[k] = v
 			}
 		}
-		parts = append(parts, partData{p.name, p.byDefault, p.up, p.maxSec, p.memPerCPU, p.freeCPUs(), p.waiting, limits})
+		parts = append(parts, partData{p.name, p.byDefault, p.up, p.maxSec, p.memPerCPU, p.freeCPUs(), p.waiting, limits, p.jobLimits})
 	}
 	return map[string]any{"nodes": nodes, "partitions": parts}
 }

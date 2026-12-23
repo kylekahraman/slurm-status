@@ -31,6 +31,14 @@ type partition struct {
 	nodes          []*node
 	waiting        int
 	limits         map[string]string // per person, nil: unknown
+	jobLimits      map[string]string // per job
+	defMemPerCPU   int64             // KiB, for jobs that name no memory
+	defMemPerNode  int64
+	memPerNode     int64 // KiB, 0: no limit
+	cpusPerNode    int64
+	maxNodes       int64
+	defaultSec     int64 // for jobs that name no time
+	mine           int   // own jobs, waiting or running
 }
 
 // cluster is what the nodes and partitions offer right now.
@@ -40,18 +48,32 @@ type cluster struct {
 	reasons  map[string]string // why a node is out of service
 	maxIndex int64             // array indices must be below this
 	noLimits bool              // the limits per person could not be read
+
+	me, account string // the user and their default account
+	qos         map[string]*limitSet
+	assocs      []*assoc
+	limitsErr   error // why the limits of QOS or accounts are unknown
+	notEnforced bool  // Slurm is set up to ignore them
 }
 
 func loadCluster() (*cluster, error) {
-	var nodesOut, partsOut, qosOut, queueOut, confOut, downOut, infoOut string
-	var nodesErr, partsErr, qosErr, queueErr error
+	var nodesOut, partsOut, qosOut, queueOut, confOut, downOut, infoOut, assocOut, userOut string
+	var nodesErr, partsErr, qosErr, queueErr, assocErr error
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		nodesOut, nodesErr = query(15*time.Second, "sinfo", "-h", "-N", "-O", "NodeList:100,Partition:100,StateLong:40,CPUsState:40,Memory:30,AllocMem:30")
 	})
 	wg.Go(func() { partsOut, partsErr = query(15*time.Second, "scontrol", "show", "partition", "-o") })
 	wg.Go(func() {
-		qosOut, qosErr = query(15*time.Second, "sacctmgr", "-nP", "show", "qos", "format=name,maxtrespu,maxjobspu,maxsubmitpu,maxwall")
+		qosOut, qosErr = query(15*time.Second, "sacctmgr", "-P", "show", "qos", "format=name,flags,maxtresperjob,maxtrespernode,maxtresperuser,maxtresperaccount,mintresperjob,maxtresmins,grptres,grptresmins,maxwall,maxjobsperuser,maxjobsperaccount,maxsubmitjobsperuser,maxsubmitjobsperaccount,grpjobs,grpsubmitjobs")
+	})
+	wg.Go(func() {
+		assocOut, assocErr = query(15*time.Second, "sacctmgr", "-P", "show", "assoc", "format=cluster,account,user,partition,parentname,defaultqos,maxtresperjob,maxtrespernode,maxtresmins,maxwall,maxjobs,maxsubmitjobs,grptres,grptresmins,grpjobs,grpsubmitjobs")
+	})
+	wg.Go(func() {
+		if u, err := user.Current(); err == nil {
+			userOut = runCmd(15*time.Second, "sacctmgr", "-nP", "show", "user", u.Username, "format=defaultaccount")
+		}
 	})
 	wg.Go(func() {
 		queueOut, queueErr = query(15*time.Second, "squeue", "-h", "-r", "-t", "PD,R", "-o", "%T|%P|%u|%N")
@@ -67,8 +89,10 @@ func loadCluster() (*cluster, error) {
 	if u, err := user.Current(); err == nil {
 		me = u.Username
 	}
-	c := parseCluster(nodesOut, partsOut, qosOut, queueOut, me)
-	c.noLimits = qosErr != nil
+	c := parseCluster(nodesOut, partsOut, queueOut, me)
+	c.account = strings.TrimSpace(userOut)
+	c.noLimits, c.limitsErr = qosErr != nil, errors.Join(qosErr, assocErr)
+	clusterName := ""
 	archs := nodeArchs(infoOut)
 	for _, n := range c.nodes {
 		n.arch = archs[n.name]
@@ -76,8 +100,13 @@ func loadCluster() (*cluster, error) {
 	for _, line := range strings.Split(confOut, "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok && strings.TrimSpace(k) == "MaxArraySize" {
 			c.maxIndex, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		} else if ok && strings.TrimSpace(k) == "ClusterName" {
+			clusterName = strings.TrimSpace(v)
+		} else if ok && strings.TrimSpace(k) == "AccountingStorageEnforce" {
+			c.notEnforced = !strings.Contains(v, "limits") && !strings.Contains(v, "safe")
 		}
 	}
+	c.addLimits(qosOut, assocOut, clusterName)
 	for _, line := range strings.Split(downOut, "\n") {
 		if name, why, ok := strings.Cut(line, " "); ok {
 			c.reasons[name] = strings.TrimSpace(why)
@@ -86,8 +115,8 @@ func loadCluster() (*cluster, error) {
 	return c, nil
 }
 
-func parseCluster(nodesOut, partsOut, qosOut, queueOut, me string) *cluster {
-	c := &cluster{reasons: map[string]string{}}
+func parseCluster(nodesOut, partsOut, queueOut, me string) *cluster {
+	c := &cluster{reasons: map[string]string{}, me: me}
 	byName := map[string]*partition{}
 	for _, line := range strings.Split(partsOut, "\n") {
 		v := map[string]string{}
@@ -103,9 +132,14 @@ func parseCluster(nodesOut, partsOut, qosOut, queueOut, me string) *cluster {
 		p := &partition{name: name, nodeSpec: v["Nodes"], byDefault: v["Default"] == "YES", up: v["State"] == "UP",
 			prio: v["PriorityJobFactor"], qos: v["QoS"]}
 		p.maxSec, _ = limitSec(v["MaxTime"])
-		if mb, err := strconv.ParseInt(v["MaxMemPerCPU"], 10, 64); err == nil {
-			p.memPerCPU = mb * 1024
+		p.defaultSec, _ = limitSec(v["DefaultTime"])
+		number := func(key string) int64 { // UNLIMITED gives 0
+			n, _ := strconv.ParseInt(v[key], 10, 64)
+			return n
 		}
+		p.memPerCPU, p.defMemPerCPU = number("MaxMemPerCPU")*1024, number("DefMemPerCPU")*1024
+		p.memPerNode, p.defMemPerNode = number("MaxMemPerNode")*1024, number("DefMemPerNode")*1024
+		p.cpusPerNode, p.maxNodes = number("MaxCPUsPerNode"), number("MaxNodes")
 		c.parts = append(c.parts, p)
 		byName[name] = p
 	}
@@ -136,27 +170,13 @@ func parseCluster(nodesOut, partsOut, qosOut, queueOut, me string) *cluster {
 			p.nodes = append(p.nodes, n)
 		}
 	}
-	for _, line := range strings.Split(qosOut, "\n") {
-		f := strings.Split(line, "|")
-		if len(f) < 5 {
-			continue
-		}
-		limits := map[string]string{"jobs": f[2], "submit": f[3], "wall": f[4]}
-		for _, tres := range strings.Split(f[1], ",") {
-			if k, v, ok := strings.Cut(tres, "="); ok {
-				limits[k] = v
-			}
-		}
-		for _, p := range c.parts {
-			if p.qos == f[0] {
-				p.limits = limits
-			}
-		}
-	}
 	for _, line := range strings.Split(queueOut, "\n") {
 		f := strings.Split(line, "|")
 		if len(f) < 4 {
 			continue
+		}
+		if p := byName[f[1]]; p != nil && f[2] == me {
+			p.mine++
 		}
 		if f[0] == "PENDING" {
 			for _, name := range strings.Split(f[1], ",") {
@@ -237,6 +257,29 @@ func (p *partition) perPerson() string {
 	return strings.Join(parts, ", ")
 }
 
+// perJob says in words how much one job may ask for.
+func (p *partition) perJob() string {
+	var parts []string
+	for _, k := range []string{"cpu", "mem", "node", "gres/gpu"} {
+		if n, ok := amountOf(k, p.jobLimits[k]); ok {
+			parts = append(parts, amountText(k, n))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// limitText is perJob and perPerson in one line.
+func (p *partition) limitText() string {
+	var parts []string
+	if own := p.perJob(); own != "" {
+		parts = append(parts, "per job "+own)
+	}
+	if own := p.perPerson(); own != "" {
+		parts = append(parts, "per person "+own)
+	}
+	return strings.Join(parts, "; ")
+}
+
 func (p *partition) freeCPUs() (free int64) {
 	for _, n := range p.nodes {
 		free += n.free
@@ -293,7 +336,7 @@ func (c *cluster) rows() []row {
 					text += fmt.Sprintf("; emptiest node: %d CPUs, %s", best.free, hbytes(best.memFree))
 				}
 				rows = append(rows, row{}, row{text: cyan("PARTITIONS OF "+shortNode(pool)) + "  " + dim(text)},
-					row{text: dim(fmt.Sprintf("%-13s %-9s %-11s %7s %8s  %s", "PARTITION", "MAX TIME", "MEM PER CPU", "WAITING", "PRIORITY", "LIMIT PER PERSON"))})
+					row{text: dim(fmt.Sprintf("%-13s %-9s %-11s %7s %8s  %s", "PARTITION", "MAX TIME", "MEM PER CPU", "WAITING", "PRIORITY", "LIMITS"))})
 			}
 			name, mem := p.name, "any"
 			if p.byDefault {
@@ -302,7 +345,7 @@ func (c *cluster) rows() []row {
 			if p.memPerCPU > 0 {
 				mem = hbytes(p.memPerCPU)
 			}
-			note := p.perPerson()
+			note := p.limitText()
 			if c.noLimits {
 				note = "unknown"
 			}
@@ -437,15 +480,7 @@ func (f *form) setting(long string) string {
 	return ""
 }
 
-func (f *form) partition(c *cluster) *partition {
-	name := f.setting("partition")
-	for _, p := range c.parts {
-		if p.name == name || name == "" && p.byDefault {
-			return p
-		}
-	}
-	return nil
-}
+func (f *form) partition(c *cluster) *partition { return c.partition(f.setting("partition")) }
 
 // checks is what the form shows about the rules of the partition.
 func (f *form) checks(c *cluster) []string {
@@ -466,79 +501,33 @@ func (f *form) checks(c *cluster) []string {
 // rules compares the job with the rules of its partition. Slurm may accept a
 // job that breaks them and let it wait forever.
 func (f *form) rules(c *cluster) (info string, problems, notes []string) {
-	name := f.setting("partition")
-	if strings.Contains(name, ",") {
-		return
-	}
-	p := f.partition(c)
-	if p == nil {
-		if name == "" {
-			return
+	r := f.request()
+	if p := c.partition(r.partition); p != nil {
+		perCPU := "any"
+		if p.memPerCPU > 0 {
+			perCPU = hbytes(p.memPerCPU)
 		}
-		return "", []string{"there is no partition " + name}, nil
-	}
-	cpus, tasks := int64(1), 1
-	if n, err := strconv.ParseInt(f.setting("cpus-per-task"), 10, 64); err == nil && n > 0 {
-		cpus = n
-	}
-	array := f.setting("array")
-	if array != "" {
-		tasks = max(1, parseRangeSize(array))
-	}
-	perCPU := "any"
-	if p.memPerCPU > 0 {
-		perCPU = hbytes(p.memPerCPU)
-	}
-	info = fmt.Sprintf("%s: up to %s, %s memory per CPU, %d CPUs free now", p.name, longTime(p.maxSec), perCPU, p.freeCPUs())
-	if own := p.perPerson(); own != "" {
-		info += "; per person " + own
-	}
-	bad := func(format string, a ...any) { problems = append(problems, fmt.Sprintf(format, a...)) }
-	if !p.up {
-		bad("%s is closed", p.name)
-	}
-	if text := f.setting("time"); text != "" {
-		if sec, ok := limitSec(text); !ok {
-			bad("cannot read the time %s", text)
-		} else if p.maxSec > 0 && (sec > p.maxSec || sec == 0) {
-			bad("%s is longer than %s allows, so the job would not start", text, p.name)
+		info = fmt.Sprintf("%s: up to %s, %s memory per CPU, %d CPUs free now", p.name, longTime(p.maxSec), perCPU, p.freeCPUs())
+		if own := p.perJob(); own != "" {
+			info += "; per job " + own
+		}
+		if own := p.perPerson(); own != "" {
+			info += "; per person " + own
 		}
 	}
-	mem := f.setting("mem")
-	if allDigits(mem) {
-		mem += "M"
-	}
-	need := memKib(mem)
-	if p.memPerCPU > 0 && need > p.memPerCPU*cpus {
-		cpus = (need + p.memPerCPU - 1) / p.memPerCPU
-		notes = append(notes, fmt.Sprintf("%s is over %s per CPU: ask for %d CPUs, or take a partition with more memory", mem, perCPU, cpus))
-	}
-	fits := len(p.nodes) == 0
-	for _, n := range p.nodes {
-		fits = fits || n.cpus >= cpus && n.mem >= need
-	}
-	if !fits {
-		bad("no node of %s has %d CPUs and %s", p.name, cpus, hbytes(need))
-	}
-	if n, err := strconv.ParseInt(p.limits["cpu"], 10, 64); err == nil && cpus > n {
-		bad("%d CPUs are more than the %d that one person may use", cpus, n)
-	}
-	if v := memKib(p.limits["mem"]); v > 0 && need > v {
-		bad("%s is more than the %s that one person may use", mem, hbytes(v))
-	}
-	if n, err := strconv.Atoi(p.limits["submit"]); err == nil && tasks > n {
-		bad("%d tasks are more than the %d jobs that one person may submit", tasks, n)
-	}
-	spec, _, _ := strings.Cut(array, "%")
-	for _, part := range strings.Split(spec, ",") {
-		if _, end, isRange := strings.Cut(part, "-"); isRange {
-			part, _, _ = strings.Cut(end, ":")
-		}
-		if n, err := strconv.ParseInt(part, 10, 64); err == nil && c.maxIndex > 0 && n >= c.maxIndex {
-			bad("array index %d is over the highest one, %d", n, c.maxIndex-1)
-		}
-	}
+	problems, notes = c.judge(r)
 	return info, problems, notes
+}
+
+// request is what the form asks for, with the options it does not show.
+func (f *form) request() *request {
+	line, _ := parseSbatch(f.kept)
+	for _, x := range f.fields {
+		if v := strings.TrimSpace(x.value); x.long != "" && v != "" {
+			line = append(line, sbatchOption{name: x.long, value: v})
+		}
+	}
+	return readRequest(f.script, line, f.environ())
 }
 
 // nextPartition steps through the partitions, starting from the current one.

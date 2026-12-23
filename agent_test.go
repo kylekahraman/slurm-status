@@ -101,7 +101,7 @@ func TestSubmitRefusesBrokenJob(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "log")
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	fakeClient(t, "sbatch", "echo x >> "+log+"; echo 900")
-	fakeClient(t, "sinfo", "exit 1")
+	fakeLimits(t)
 	files := goodProject()
 	t.Chdir(project(t, files))
 	if err := cmdSubmit([]string{"--parsable", "jobs/run.sh"}); err != nil {

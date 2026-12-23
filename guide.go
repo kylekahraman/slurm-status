@@ -33,7 +33,7 @@ func (c *cluster) guide(archs map[string]string) string {
 	b.WriteString("1. Take the processor type that your programs are built for.\n")
 	b.WriteString("2. Of the partitions that allow your time and memory per CPU, take the one with the highest priority number: it starts soonest.\n")
 	b.WriteString("3. Memory per CPU is a hard limit. For more, take a partition with more memory or ask for more CPUs.\n")
-	b.WriteString("4. A job over a time limit may be accepted and then wait forever. G means 1024 MiB.\n")
+	b.WriteString("4. A job over any limit, such as the CPUs per job, is refused here. Slurm itself would accept it and never start it. G means 1024 MiB.\n")
 	if c.maxIndex > 0 {
 		fmt.Fprintf(&b, "5. Array indices go up to %d. Use one array for many subjects, not many jobs.\n", c.maxIndex-1)
 	}
@@ -81,8 +81,8 @@ func (c *cluster) guide(archs map[string]string) string {
 			if p.byDefault {
 				b.WriteString(" default")
 			}
-			if own := p.perPerson(); own != "" {
-				b.WriteString("; per person " + own)
+			if own := p.limitText(); own != "" {
+				b.WriteString("; " + own)
 			}
 			if p.waiting > 0 {
 				fmt.Fprintf(&b, "; %d waiting", p.waiting)
@@ -95,7 +95,7 @@ func (c *cluster) guide(archs map[string]string) string {
 	}
 	b.WriteString(`
 WORKFLOW: cluster tool, or the command in a shell on the cluster
-1. cluster_submit, or slurm submit [sbatch options] script [args]. It refuses a job that must fail.
+1. cluster_submit, or slurm submit [sbatch options] script [args]. It refuses a job that must fail or can never start.
 2. Do not poll. Run the notify command from the answer in the background, or use cluster_wait, or slurm wait <id>.
 3. After a failure: cluster_failures, or slurm f --brief <id>. Fix the cause.
 4. cluster_rerun, or slurm rerun <id> -y. It runs only the failed tasks again.

@@ -88,6 +88,7 @@ func (c *cluster) partitionPanel(name string, width int) []string {
 			limit = "none"
 		}
 		add("per person", limit)
+		add("per job", p.perJob())
 		out = append(out, "", cyan("NODES"), dim(nodeHead))
 		for _, n := range p.nodes {
 			out = append(out, ansi.Truncate(c.nodeLine(n), width, "…"))

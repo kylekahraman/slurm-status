@@ -82,11 +82,19 @@ func directives(path string) []sbatchOption {
 		return nil
 	}
 	defer f.Close()
-	head, _ := io.ReadAll(io.LimitReader(f, 8<<10))
+	head, _ := io.ReadAll(io.LimitReader(f, 64<<10))
+	return parseDirectives(string(head))
+}
+
+// parseDirectives stops at the first command, as sbatch does.
+func parseDirectives(script string) []sbatchOption {
 	var opts []sbatchOption
-	for _, line := range strings.Split(string(head), "\n") {
+	for _, line := range strings.Split(script, "\n") {
 		text, ok := strings.CutPrefix(line, "#SBATCH")
 		if !ok {
+			if line = strings.TrimSpace(line); line != "" && line[0] != '#' {
+				break
+			}
 			continue
 		}
 		words, err := splitWords(text)
@@ -156,6 +164,7 @@ type form struct {
 	from   template
 	fields []field // the last one holds the script arguments
 	kept   []string
+	script []sbatchOption // what the script itself asks for
 	at     int
 }
 
@@ -179,7 +188,8 @@ func newForm(t template) *form {
 		}
 		return false
 	}
-	for _, o := range directives(path) {
+	f.script = directives(path)
+	for _, o := range f.script {
 		set(o, func(x *field) { x.fromScript = o.value })
 	}
 	if t.old == nil {
